@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import OpenAI from "openai";
 import { Failure, openAI, type Board } from "../src/model.ts";
+import { storyboardResponse } from "../release/storyboard.mts";
 import { service } from "../src/service.ts";
 import sample from "../examples/storyboard.json" with { type: "json" };
 
@@ -16,10 +17,11 @@ test("PostgreSQL: deduplication, concurrent inserts and updates, stale revisions
   try {
     owner = await addProject(db, id);
     let count = 0;
-    const app = service(db, async (input) => {
+    const handle = service(db, async (input) => {
       count++;
       return input.target ? card : { scenes: [card, card] };
     });
+    const app = handle.bind(null, owner);
     const key = randomUUID();
     const generate = () => app(id, "generate", { script: sample.script }, key);
     const results = await Promise.allSettled([generate(), generate()]);
@@ -27,6 +29,21 @@ test("PostgreSQL: deduplication, concurrent inserts and updates, stale revisions
     assert.ok(results.some((r) => r.status === "fulfilled"));
     assert.equal(count, 1);
     assert.equal(await app(id, "read", null), null);
+    const { provenance: origins, ...draft } = storyboardResponse.parse(
+      await app(id, "recover", null),
+    );
+    assert.deepEqual(draft, board);
+    for (const card of board.scenes)
+      assert.equal(origins[card.id].source, "demo");
+    await db.query(
+      "UPDATE storyboard_requests SET created_at=now()-interval '61 minutes' WHERE project_id=$1",
+      [id],
+    );
+    assert.equal(await app(id, "recover", null), null);
+    await db.query(
+      "UPDATE storyboard_requests SET created_at=now() WHERE project_id=$1",
+      [id],
+    );
     await assert.rejects(app(id, "generate", { script: "Другое" }, key), {
       message: "IDEMPOTENCY_CONFLICT",
     });
@@ -36,8 +53,14 @@ test("PostgreSQL: deduplication, concurrent inserts and updates, stale revisions
       assert.equal(saved.filter((s) => s.status === "fulfilled").length, 1);
       await assert.rejects(put(), { message: "CONFLICT" });
     }
-    const current = (await app(id, "read", null)) as Board;
+    const { provenance, ...current } = storyboardResponse.parse(
+      await app(id, "read", null),
+    );
     assert.equal(current.revision, 2);
+    assert.deepEqual(await app(id, "recover", null), {
+      ...current,
+      provenance,
+    });
     assert.deepEqual(current.scenes, board.scenes);
     const target = current.scenes[1].id;
     const retry = randomUUID();
@@ -115,7 +138,7 @@ test("SDK: real request serialization, strict schemas and safe errors without ne
   assert.equal(calls.length, 5);
 });
 
-test("failed claims: retry known failures immediately, protect ambiguous outcomes", async () => {
+test("failed claims: require a fresh key after known and ambiguous failures", async () => {
   const db = new Pool();
   const project = randomUUID();
   let owner: string | undefined;
@@ -128,22 +151,23 @@ test("failed claims: retry known failures immediately, protect ambiguous outcome
       "CANCELLED",
     ]) {
       let calls = 0;
-      const app = service(db, async () => {
+      const handle = service(db, async () => {
         if (++calls === 1) {
           if (code === "INVALID_OUTPUT") return {};
           throw new Failure(code === "RATE_LIMIT" ? 429 : 504, code);
         }
         return { scenes: [card] };
       });
+      const app = handle.bind(null, owner);
       const key = randomUUID();
       const run = (token = key) =>
         app(project, "generate", { script: "QA" }, token);
-      await assert.rejects(run(), { message: code });
-      if (code === "TIMEOUT" || code === "CANCELLED") {
-        await assert.rejects(run(), { message: "OUTCOME_UNKNOWN" });
-        assert.equal(calls, 1);
-        await run(randomUUID());
-      } else await run();
+      const message =
+        code === "TIMEOUT" || code === "CANCELLED" ? "OUTCOME_UNKNOWN" : code;
+      await assert.rejects(run(), { message });
+      await assert.rejects(run(), { message });
+      assert.equal(calls, 1);
+      await run(randomUUID());
       assert.equal(calls, 2);
     }
   } finally {
@@ -176,4 +200,56 @@ test("SDK abort reaches the outgoing request", { timeout: 3000 }, async () => {
     message: "CANCELLED",
   });
   assert.equal(aborted, true);
+});
+
+test("ownership is checked again after generation without holding a connection", async () => {
+  const db = new Pool({ max: 1, connectionTimeoutMillis: 3000 });
+  const project = randomUUID();
+  const users: string[] = [];
+  try {
+    const owner = await addProject(db, project);
+    users.push(owner);
+    const next = await addProject(db, randomUUID());
+    users.push(next);
+    let calls = 0;
+    const handle = service(db, async () => {
+      calls++;
+      await db.query("UPDATE projects SET owner_id=$2 WHERE id=$1", [
+        project,
+        next,
+      ]);
+      return { scenes: [card] };
+    });
+    for (const action of [
+      "read",
+      "recover",
+      "save",
+      "generate",
+      "regenerate",
+    ] as const) {
+      await assert.rejects(handle(next, project, action, {}, randomUUID()), {
+        message: "NOT_FOUND",
+      });
+    }
+    assert.equal(calls, 0);
+    const key = randomUUID();
+    await assert.rejects(
+      handle(owner, project, "generate", { script: "QA" }, key),
+      { message: "NOT_FOUND" },
+    );
+    assert.equal(calls, 1);
+    const { rows } = await db.query(
+      "SELECT result FROM storyboard_requests WHERE project_id=$1 AND request_key=$2",
+      [project, key],
+    );
+    assert.deepEqual(rows, [{ result: null }]);
+    await assert.rejects(
+      handle(next, project, "generate", { script: "QA" }, key),
+      { message: "IDEMPOTENCY_CONFLICT" },
+    );
+    assert.equal(calls, 1);
+  } finally {
+    await db.query('DELETE FROM "user" WHERE id=ANY($1::text[])', [users]);
+    await db.end();
+  }
 });
