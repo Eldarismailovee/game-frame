@@ -306,6 +306,7 @@ button:focus-visible {
   outline: 2px solid #8a7bf4;
   outline-offset: 1px;
 }
+textarea[aria-invalid="true"],
 textarea:invalid,
 input:invalid {
   outline: 1px solid #e17a6d;
@@ -575,5 +576,96 @@ dialog input {
 @keyframes session-spin {
   to {
     transform: rotate(360deg);
+  }
+}
+.origins,
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.origins {
+  margin: -4px 0 14px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.badge {
+  padding: 4px 10px;
+  border-radius: 20px;
+  background: #f1f2f7;
+  color: #50536a;
+}
+.badge.ai {
+  color: #4938b7;
+  background: #eeeaff;
+}
+.badge.manual {
+  color: #16604d;
+  background: #e3f5ed;
+}
+.badge.demo {
+  color: #82531d;
+  background: #fff1d6;
+}
+.delete-scene {
+  color: #985057;
+  padding: 9px;
+}
+button.delete-scene:enabled:hover {
+  background: #ffedee;
+  color: #a72d38;
+}
+button.manual,
+.add-scene {
+  margin-top: 10px;
+  border: 1px solid var(--edge);
+  background: white;
+  color: var(--accent);
+  width: 100%;
+  padding: 12px;
+}
+.add-scene {
+  border-style: dashed;
+  border-color: #aaa2eb;
+}
+.draft-note,
+.paper p[role="status"] {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+  margin: 12px 0;
+}
+.feedback {
+  background: white;
+  border: 1px solid var(--edge);
+  padding: 14px 18px;
+  border-radius: 12px;
+  margin: 12px 0;
+}
+.feedback .actions {
+  margin-top: 6px;
+  color: var(--accent);
+}
+main > button.manual {
+  margin: 0 0 12px;
+}
+.layout > * {
+  min-width: 0;
+}
+@media (max-width: 520px) {
+  .regen {
+    order: 5;
+    width: 100%;
+  }
+  .delete-scene {
+    margin-left: auto;
+  }
+  .bar {
+    gap: 6px;
+  }
+  .summary {
+    flex-wrap: wrap;
   }
 }
