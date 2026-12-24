@@ -1,3 +1,5 @@
+import { cleanupOperations } from "./operations.ts";
+import { cleanupEvidence } from "./provenance.ts";
 import { betterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
 import { passkey } from "@better-auth/passkey";
@@ -170,6 +172,8 @@ export function startLimitCleanup(db: Pool) {
     running = true;
     try {
       await db.query("DELETE FROM auth_limits WHERE expires <= now()");
+      await cleanupEvidence(db);
+      await cleanupOperations(db);
     } catch {
       console.warn("AUTH_LIMIT_CLEANUP_FAILED");
     } finally {
