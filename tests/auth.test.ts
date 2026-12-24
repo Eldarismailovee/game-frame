@@ -1,13 +1,12 @@
 import { hash } from "@node-rs/argon2";
-import { test } from "node:test";
+import { after, describe, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { ZodError } from "zod";
 import { Pool } from "pg";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { ServerResponse, IncomingMessage } from "node:http";
 import { Socket } from "node:net";
 import { sendAuthResponse } from "../src/auth-response.ts";
-import { createHmac } from "node:crypto";
 import { createAuth, deliveryFailure } from "../src/auth.ts";
 async function checkCookies(response: Response, name: string) {
   const expected = response.headers.getSetCookie();
@@ -22,18 +21,16 @@ async function checkCookies(response: Response, name: string) {
 }
 
 const origin = "https://localhost:4174";
-test("Better Auth registration, login, revocation, reset, consent, deletion and limits", async () => {
+describe("Better Auth", () => {
   const db = new Pool();
-  const email = randomUUID() + "@example.com",
-    password = randomUUID(),
-    ip = randomUUID();
-  try {
-    let link = "";
-    for (const provider of ["GOOGLE", "APPLE", "GITHUB"]) {
-      process.env[provider + "_CLIENT_ID"] = "example";
-      process.env[provider + "_CLIENT_SECRET"] = randomUUID();
-    }
+  after(() => db.end());
+
+  function fixture(options: Parameters<typeof createAuth>[4] = {}) {
+    const email = randomUUID() + "@example.com";
+    const password = randomUUID();
+    const ip = randomUUID();
     const secret = randomUUID() + randomUUID();
+    let link = "";
     const { route, session } = createAuth(
       db,
       origin,
@@ -41,6 +38,7 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
       async (_, url) => {
         link = url;
       },
+      { env: {}, ...options },
     );
     const call = (
       path: string,
@@ -56,63 +54,102 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
         }),
         source,
       );
-    for (const [provider, scope] of Object.entries({
-      google: ["openid", "email"],
-      apple: ["email"],
-      github: ["user:email"],
-    })) {
-      const response = await call("/auth/social", { provider });
-      await checkCookies(response, "state");
-      const data = await response.json();
-      assert.equal(response.status, 200);
-      const url = new URL(data.url);
-      assert.deepEqual(
-        url.searchParams.get("scope")?.split(" ").sort(),
-        scope.sort(),
-      );
-    }
-    await assert.rejects(
-      call("/register", { email, password: " ".repeat(12) }),
-      ZodError,
-    );
-    const register = await call("/register", {
-      email: email.toUpperCase(),
-      password,
-    });
-    assert.equal(register.status, 200);
-    assert.equal((await call("/register", { email, password })).status, 200);
-    const account = await db.query(
-      'SELECT u.id,u.marketing,a.password FROM "user" u JOIN account a ON a."userId"=u.id WHERE u.email=$1',
-      [email],
-    );
-    const user = account.rows[0];
-    assert.equal(user.marketing, false);
-    assert.ok(user.password.startsWith("$argon2id$"));
-    const wrong = await call("/login", { email, password: randomUUID() });
-    const unknown = await call("/login", { email: "test-" + email, password });
-    assert.equal(wrong.status, 401);
-    assert.deepEqual(await wrong.json(), await unknown.json());
     const login = async (p: string = password) => {
       const res = await call("/login", { email, password: p });
       assert.equal(res.status, 200);
       const cookie = res.headers
         .getSetCookie()
-        .find((c) => c.includes("session_token="))!;
+        .find((c) => c.includes("session_token="));
+      assert.ok(cookie);
       for (const flag of ["HttpOnly", "Secure", "SameSite=Lax"])
         assert.ok(cookie.toLowerCase().includes(flag.toLowerCase()));
       return cookie.split(";")[0];
     };
-    const first = await login(),
-      second = await login();
-    assert.ok(first !== second);
-    for (const [path, cookie] of [
-      ["/auth/key/register-options", second],
-      ["/auth/key/options", ""],
-    ]) {
-      const options = await call(path, {}, cookie);
-      await checkCookies(options, "better-auth-passkey");
-      assert.ok((await options.json()).challenge);
+
+    const get = (cookie: string) => session(new Headers({ cookie }));
+    async function requestReset() {
+      const response = await call("/reset-password", { email });
+      assert.ok(response.ok);
+      assert.ok(link.startsWith(origin + "/#reset="));
+      return link.split("=")[1];
     }
+    return {
+      email,
+      password,
+      ip,
+      secret,
+      route,
+      call,
+      login,
+      get,
+      requestReset,
+    };
+  }
+
+  async function registered(t: TestContext) {
+    const ctx = fixture();
+    const { call, email, password } = ctx;
+    t.after(async () => {
+      await db.query('DELETE FROM "user" WHERE email=$1', [email]);
+    });
+    const response = await call("/register", {
+      email: email.toUpperCase(),
+      password,
+    });
+    assert.equal(response.status, 200);
+    const { rows } = await db.query(
+      'SELECT u.id,u.marketing,a.password FROM "user" u JOIN account a ON a."userId"=u.id WHERE u.email=$1',
+      [email],
+    );
+    assert.equal(rows.length, 1);
+    return { ...ctx, user: rows[0] };
+  }
+
+  for (const [provider, scope] of Object.entries({
+    google: ["email", "openid"],
+    apple: ["email"],
+    github: ["user:email"],
+  })) {
+    test(provider + " requests minimal scopes and sets state", async () => {
+      const prefix = provider.toUpperCase();
+      const { call } = fixture({
+        env: {
+          [prefix + "_CLIENT_ID"]: "example",
+          [prefix + "_CLIENT_SECRET"]: randomUUID(),
+        },
+      });
+      const response = await call("/auth/social", { provider });
+      assert.equal(response.status, 200);
+      await checkCookies(response, "state");
+      const url = new URL((await response.json()).url);
+      assert.deepEqual(url.searchParams.get("scope")?.split(" ").sort(), scope);
+    });
+  }
+
+  test("session lists no providers without OAuth configuration", async () => {
+    const { route, ip } = fixture();
+    const response = await route(new Request(origin + "/auth/session"), ip);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).providers, []);
+  });
+
+  test("registration rejects a whitespace-only password", async () => {
+    const { call, email } = fixture();
+    await assert.rejects(
+      call("/register", { email, password: " ".repeat(12) }),
+      ZodError,
+    );
+  });
+
+  test("registration uses Argon2id and defaults marketing to off", async (t) => {
+    const { user } = await registered(t);
+    assert.equal(user.marketing, false);
+    assert.ok(user.password.startsWith("$argon2id$"));
+  });
+
+  test("duplicate registration succeeds without duplicating the starter project", async (t) => {
+    const { user, call, email, password } = await registered(t);
+    assert.equal((await call("/register", { email, password })).status, 200);
     assert.equal(
       (
         await db.query(
@@ -122,16 +159,54 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
       ).rowCount,
       1,
     );
-    const get = (cookie: string) => session(new Headers({ cookie }));
-    await call("/auth/logout", {}, first);
-    await assert.rejects(get(first));
+  });
+
+  test("wrong password and unknown address give the same login failure", async (t) => {
+    const { call, email, password } = await registered(t);
+    const wrong = await call("/login", { email, password: randomUUID() });
+    const unknown = await call("/login", { email: "test-" + email, password });
+    assert.equal(wrong.status, 401);
+    assert.equal(unknown.status, 401);
+    assert.deepEqual(await wrong.json(), await unknown.json());
+  });
+
+  test("login rotates cookies and logout revokes only the selected session", async (t) => {
+    const { call, user, get, login } = await registered(t);
+    const first = await login();
+    const second = await login();
+    assert.ok(first !== second);
+    assert.ok((await call("/auth/logout", {}, first)).ok);
+    await assert.rejects(get(first), { message: "UNAUTHORIZED" });
     assert.equal((await get(second)).user.id, user.id);
+  });
+
+  test("passkey options preserve registration and login challenges", async (t) => {
+    const { call, login } = await registered(t);
+    for (const [path, cookie] of [
+      ["/auth/key/register-options", await login()],
+      ["/auth/key/options", ""],
+    ]) {
+      const options = await call(path, {}, cookie);
+      await checkCookies(options, "better-auth-passkey");
+      assert.ok((await options.json()).challenge);
+    }
+  });
+
+  test("password reset hides account existence", async (t) => {
+    const { call, email } = await registered(t);
     const reset = await call("/reset-password", { email });
     const missing = await call("/reset-password", { email: "other-" + email });
+    assert.equal(reset.status, 200);
+    assert.equal(missing.status, 200);
     assert.deepEqual(await reset.json(), await missing.json());
-    assert.ok(link.startsWith(origin + "/#reset="));
+  });
+
+  test("reset token is single-use and changing password revokes all sessions", async (t) => {
+    const { call, login, get, requestReset } = await registered(t);
+    const first = await login();
+    const second = await login();
+    const token = await requestReset();
     const newPassword = " " + randomUUID() + " ";
-    const token = link.split("=")[1];
     await assert.rejects(
       call("/reset-password/confirm", { token, newPassword: " ".repeat(12) }),
       ZodError,
@@ -140,11 +215,18 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
       (await call("/reset-password/confirm", { token, newPassword })).status,
       200,
     );
-    await assert.rejects(get(second));
+    await assert.rejects(get(first), { message: "UNAUTHORIZED" });
+    await assert.rejects(get(second), { message: "UNAUTHORIZED" });
     assert.ok(
       !(await call("/reset-password/confirm", { token, newPassword })).ok,
     );
-    const last = await login(newPassword);
+
+    await login(newPassword);
+  });
+
+  test("marketing opt-in updates the session and rejects extra fields", async (t) => {
+    const { call, login, get } = await registered(t);
+    const last = await login();
     const updated = await call("/auth/marketing", { marketing: true }, last);
     assert.ok(updated.ok);
     await checkCookies(updated, "session_token");
@@ -153,7 +235,10 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
       ZodError,
     );
     assert.equal((await get(last)).user.marketing, true);
-    await call("/reset-password", { email });
+  });
+
+  test("legacy short passwords still work for login and deletion", async (t) => {
+    const { call, login, user } = await registered(t);
     // Simulate a credential created before the new minimum length.
     const legacy = randomUUID().slice(0, 9);
     await db.query(
@@ -165,7 +250,15 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
       (await call("/auth/delete", { password: legacy }, legacySession)).status,
       200,
     );
-    await assert.rejects(get(last));
+  });
+
+  test("deletion removes account data, outstanding resets and other sessions", async (t) => {
+    const { call, login, user, password, get, requestReset } =
+      await registered(t);
+    const last = await login();
+    await requestReset();
+    assert.ok((await call("/auth/delete", { password }, await login())).ok);
+    await assert.rejects(get(last), { message: "UNAUTHORIZED" });
     for (const sql of [
       'SELECT id FROM "user" WHERE id=$1',
       'SELECT id FROM session WHERE "userId"=$1',
@@ -175,50 +268,51 @@ test("Better Auth registration, login, revocation, reset, consent, deletion and 
     ]) {
       assert.equal((await db.query(sql, [user.id])).rowCount, 0);
     }
-    for (const path of ["/login", "/register", "/reset-password"]) {
-      const fixed = randomUUID(),
-        address = randomUUID() + "@example.com";
-      for (let n = 0; n < 8; n++) {
-        for (const [target, source] of [
-          [address, randomUUID()],
-          [randomUUID() + "@example.com", fixed],
-        ]) {
-          const attempt = call(path, { email: target, extra: 1 }, "", source);
-          if (path === "/login") assert.equal((await attempt).status, 401);
-          else await assert.rejects(attempt, ZodError);
+  });
+
+  for (const path of ["/login", "/register", "/reset-password"]) {
+    for (const key of ["ip", "email"] as const) {
+      test(path + " limits " + key + " until the window expires", async () => {
+        const client = await db.connect();
+        try {
+          // PostgreSQL now() stays fixed for all attempts in this transaction.
+          await client.query("BEGIN");
+          const ctx = fixture({ limitDb: client });
+          const attempt = () => {
+            const email =
+              key === "email" ? ctx.email : randomUUID() + "@example.com";
+            const ip = key === "ip" ? ctx.ip : randomUUID();
+            return ctx.call(path, { email, extra: 1 }, "", ip);
+          };
+          // Invalid payloads reach validation only when the limiter allows them.
+          async function allowed() {
+            if (path === "/login") assert.equal((await attempt()).status, 401);
+            else await assert.rejects(attempt(), ZodError);
+          }
+          for (let n = 0; n < 8; n++) await allowed();
+          await assert.rejects(attempt(), { message: "RATE_LIMIT" });
+          const bucket = createHmac("sha256", ctx.secret)
+            .update(path + "|" + key + ":" + ctx[key])
+            .digest("hex");
+          await client.query(
+            "UPDATE auth_limits SET expires=now()-interval '1 second' WHERE bucket=$1",
+            [bucket],
+          );
+          await allowed();
+          const { rows } = await client.query(
+            "SELECT attempts,expires>now() AS active FROM auth_limits WHERE bucket=$1",
+            [bucket],
+          );
+          assert.deepEqual(rows, [{ attempts: 1, active: true }]);
+        } finally {
+          try {
+            await client.query("ROLLBACK");
+          } finally {
+            client.release();
+          }
         }
-      }
-      await assert.rejects(call(path, { email: address }, "", randomUUID()), {
-        message: "RATE_LIMIT",
       });
-      await assert.rejects(
-        call(path, { email: randomUUID() + "@example.com" }, "", fixed),
-        { message: "RATE_LIMIT" },
-      );
-      const bucket = createHmac("sha256", secret)
-        .update(path + "|ip:" + fixed)
-        .digest("hex");
-      await db.query(
-        "UPDATE auth_limits SET expires=now()-interval '1 second' WHERE bucket=$1",
-        [bucket],
-      );
-      const next = call(
-        path,
-        { email: randomUUID() + "@example.com", extra: 1 },
-        "",
-        fixed,
-      );
-      if (path === "/login") assert.equal((await next).status, 401);
-      else await assert.rejects(next, ZodError);
-      const { rows } = await db.query(
-        "SELECT attempts,expires>now() AS active FROM auth_limits WHERE bucket=$1",
-        [bucket],
-      );
-      assert.deepEqual(rows, [{ attempts: 1, active: true }]);
     }
-  } finally {
-    await db.query('DELETE FROM "user" WHERE email=$1', [email]);
-    await db.end();
   }
 });
 
