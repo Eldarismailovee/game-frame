@@ -1,0 +1,24 @@
+{
+  "revision": 0,
+  "script": "Открываем окно. Показываем город.",
+  "scenes": [
+    {
+      "id": "8362a8c2-bb58-4cc0-bd81-26d33ae7778d",
+      "description": "Открывается окно.",
+      "durationSec": 3,
+      "imagePrompt": "Окно в утреннем свете"
+    },
+    {
+      "id": "691e3179-b81f-4999-99fb-7dd5d25065b2",
+      "description": "Вид на город.",
+      "durationSec": 5,
+      "imagePrompt": "Панорама города"
+    }
+  ],
+  "operations": [
+    {
+      "sceneId": "8362a8c2-bb58-4cc0-bd81-26d33ae7778d",
+      "operationId": "631705c1-32b4-41c0-9bd3-ff046fe7b11d"
+    }
+  ]
+}

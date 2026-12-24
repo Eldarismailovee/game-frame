@@ -12,5 +12,8 @@ export async function sendAuthResponse(
     const value = response.headers.get(name);
     if (value) res.setHeader(name, value);
   }
-  res.end(Buffer.from(await response.arrayBuffer()));
+  const body = Buffer.from(await response.arrayBuffer());
+  if (![204, 304].includes(response.status))
+    res.setHeader("Content-Length", body.length);
+  res.end(body);
 }

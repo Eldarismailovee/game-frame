@@ -1,3 +1,4 @@
+import { remember } from "./draft-operation.ts";
 import { useEffect, useState, useRef, type ReactNode } from "react";
 import {
   startAuthentication,
@@ -173,7 +174,16 @@ function Policy({ privacy }: { privacy: boolean }) {
     </>
   );
 }
-export function Account({ user, exit }: { user: User; exit: () => void }) {
+export function Account({
+  user,
+  exit,
+  dirty,
+}: {
+  user: User;
+  exit: () => void;
+  dirty: boolean;
+}) {
+  const [confirmExit, setConfirmExit] = useState(false);
   const modal = useRef<HTMLDialogElement>(null);
   const [remove, setRemove] = useState(false);
   const [marketing, setMarketing] = useState(user.marketing);
@@ -193,6 +203,7 @@ export function Account({ user, exit }: { user: User; exit: () => void }) {
         className="profile"
         ref={modal}
         onClose={() => {
+          setConfirmExit(false);
           setRemove(false);
           setSecret("");
           setStatus("");
@@ -282,18 +293,25 @@ export function Account({ user, exit }: { user: User; exit: () => void }) {
               <Fingerprint />
               Добавить ключ доступа
             </button>
+            {dirty && confirmExit && (
+              <p role="alert">Несохранённые изменения будут потеряны.</p>
+            )}
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
+              onClick={() => {
+                if (dirty && !confirmExit) {
+                  setConfirmExit(true);
+                  return;
+                }
                 run(async () => {
                   await api("/auth/logout", {});
                   exit();
-                })
-              }
+                });
+              }}
             >
               <LogOut />
-              Выйти
+              {dirty && confirmExit ? "Выйти без сохранения" : "Выйти"}
             </button>
             <button
               type="button"
@@ -330,7 +348,7 @@ type Mode = keyof typeof titles;
 export function Access({
   children,
 }: {
-  children: (account: ReactNode) => ReactNode;
+  children: (account: (dirty: boolean) => ReactNode) => ReactNode;
 }) {
   const [token, setToken] = useState(() =>
     new URLSearchParams(location.hash.slice(1)).get("reset"),
@@ -352,6 +370,7 @@ export function Access({
     if (next !== "reset") setToken(null);
   }
   function exit() {
+    remember(null);
     channel.current?.postMessage("logout");
     setState((prev) => prev && { ...prev, user: null });
     change("login");
@@ -361,14 +380,21 @@ export function Access({
   useEffect(() => {
     const ch = (channel.current = new BroadcastChannel("kadr-account"));
     ch.onmessage = () => {
+      remember(null);
       setState((prev) => prev && { ...prev, user: null });
       if (!location.hash.startsWith("#reset=")) change("login");
       setAddress("");
     };
-    const expired = () => setState((prev) => prev && { ...prev, user: null });
+    const expired = () => {
+      remember(null);
+      setState((prev) => prev && { ...prev, user: null });
+    };
     window.addEventListener("session-expired", expired);
     api("/auth/session")
-      .then(setState)
+      .then((next) => {
+        if (!next.user) remember(null);
+        setState(next);
+      })
       .catch(() => setStatus("Не удалось проверить сеанс. Обновите страницу."));
     return () => {
       ch.close();
@@ -396,8 +422,11 @@ export function Access({
         )}
       </div>
     );
-  if (state.user && !token)
-    return children(<Account user={state.user} exit={exit} />);
+  const user = state.user;
+  if (user && !token)
+    return children((dirty) => (
+      <Account user={user} exit={exit} dirty={dirty} />
+    ));
   async function submit() {
     if (mode === "forgot") {
       if (!email.safeParse(address).success)

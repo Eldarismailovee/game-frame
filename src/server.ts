@@ -1,3 +1,4 @@
+import { storyboardHttp } from "./storyboard-http.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:https";
 import { sendAuthResponse } from "./auth-response.ts";
@@ -13,11 +14,45 @@ import { Failure, openAI, type Generator } from "./model.ts";
 import example from "../examples/storyboard.json" with { type: "json" };
 
 import contract from "../release/contract.json" with { type: "json" };
-import { resolve } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
-if (process.env.PGHOST !== resolve(".preview"))
-  throw new Error("Запустите через npm start");
+function isAllowedOrigin(req: IncomingMessage, origin: string, apple: boolean) {
+  if (apple || req.headers.origin === origin) return true;
+  return (
+    req.headers.origin === undefined &&
+    ["GET", "HEAD"].includes(req.method ?? "")
+  );
+}
+
+function reportFailure(error: unknown, event: string) {
+  const requestId = randomUUID();
+  const code =
+    error && typeof error === "object" && "code" in error ? error.code : null;
+  const known = [
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "ENOENT",
+    "53300",
+    "57P01",
+    "42P01",
+    "42703",
+    "23503",
+    "23505",
+    "40P01",
+    "57014",
+  ];
+  console.error({
+    event,
+    requestId,
+    code: typeof code === "string" && known.includes(code) ? code : "UNKNOWN",
+  });
+  return requestId;
+}
+
 const db = new Pool();
+db.on("error", (error) => reportFailure(error, "DB_POOL_ERROR"));
 const { limits } = contract;
 
 const demo: Generator = async ({ script, target }, signal) => {
@@ -93,14 +128,27 @@ function configuredGenerator() {
   if (!config.success)
     throw new Error("Проверьте настройки тестового доступа OpenAI");
   const env = config.data;
-  return openAI(new OpenAI({ apiKey: env.OPENAI_API_KEY }), {
-    model: env.OPENAI_STORYBOARD_MODEL,
-    generateMs: env.STORYBOARD_GENERATE_TIMEOUT_MS,
-    regenerateMs: env.STORYBOARD_REGENERATE_TIMEOUT_MS,
-    maxTokens: env.STORYBOARD_MAX_OUTPUT_TOKENS,
-  });
+  return openAI(
+    new OpenAI({ apiKey: env.OPENAI_API_KEY, logLevel: "off", maxRetries: 0 }),
+    {
+      model: env.OPENAI_STORYBOARD_MODEL,
+      generateMs: env.STORYBOARD_GENERATE_TIMEOUT_MS,
+      regenerateMs: env.STORYBOARD_REGENERATE_TIMEOUT_MS,
+      maxTokens: env.STORYBOARD_MAX_OUTPUT_TOKENS,
+    },
+  );
 }
-const handle = service(db, live ? configuredGenerator() : demo);
+const handle = service(
+  db,
+  live ? configuredGenerator() : demo,
+  live ? "ai" : "demo",
+);
+const requestTimeout = z.coerce
+  .number()
+  .int()
+  .positive()
+  .default(90000)
+  .parse(process.env.STORYBOARD_REQUEST_TIMEOUT_MS);
 const port = Number(process.env.PORT ?? 4173);
 const origin = process.env.AUTH_ORIGIN ?? "https://localhost:" + port;
 if (new URL(origin).origin !== origin || !origin.startsWith("https://"))
@@ -113,7 +161,10 @@ const identity = createAuth(
   db,
   origin,
   process.env.BETTER_AUTH_SECRET ??
-    readFileSync(".preview/auth-secret", "utf8").trim(),
+    readFileSync(
+      process.env.AUTH_SECRET_PATH ?? ".preview/auth-secret",
+      "utf8",
+    ).trim(),
   smtp
     ? async (to, link) => {
         await smtp.sendMail({
@@ -139,156 +190,203 @@ const assets = new Map([
   ],
 ]);
 const stopCleanup = startLimitCleanup(db);
-createServer(
+const active = new Set<Promise<void>>();
+const server = createServer(
   {
-    key: readFileSync(".preview/localhost.key"),
-    cert: readFileSync(".preview/localhost.crt"),
+    key: readFileSync(process.env.TLS_KEY_PATH ?? ".preview/localhost.key"),
+    cert: readFileSync(process.env.TLS_CERT_PATH ?? ".preview/localhost.crt"),
   },
-  async (req, res) => {
-    const controller = new AbortController();
-    // IncomingMessage closes on normal body completion too. Watch the response instead.
-    res.once("close", () => {
-      if (!res.writableFinished) controller.abort();
+  (req, res) => {
+    const task = serve(req, res);
+    active.add(task);
+    task
+      .catch((error) => {
+        reportFailure(error, "RESPONSE_ERROR");
+        res.destroy();
+      })
+      .finally(() => active.delete(task));
+  },
+).listen(port, process.env.LISTEN_HOST ?? "127.0.0.1", () =>
+  console.log(origin),
+);
+
+async function serve(req: IncomingMessage, res: ServerResponse) {
+  const deadline = performance.now() + requestTimeout;
+  const controller = new AbortController();
+  // IncomingMessage closes on normal body completion too. Watch the response instead.
+  res.once("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
+  );
+  const send = (status: number, data: unknown) => {
+    if (res.destroyed) return;
+    const payload = Buffer.from(JSON.stringify(data));
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Content-Length": payload.length,
     });
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader(
-      "Content-Security-Policy",
-      "default-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
-    );
-    const send = (status: number, data: unknown) => {
-      if (res.destroyed) return;
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(data));
-    };
+    res.end(payload);
+  };
+  try {
+    let url: URL;
     try {
-      const path = req.url ?? "";
-      const apple =
-        path.split("?")[0] === "/api/auth/callback/apple" &&
-        req.headers.origin === "https://appleid.apple.com";
-      if (
-        req.headers.host !== new URL(origin).host ||
-        (!apple &&
-          ((req.headers.origin && req.headers.origin !== origin) ||
-            (req.method !== "GET" && req.headers.origin !== origin)))
-      )
-        throw new Failure(403, "FORBIDDEN");
-      res.setHeader("Referrer-Policy", "no-referrer");
-      if (path === "/mode" && req.method === "GET") return send(200, { live });
-      const asset = assets.get(path);
-      if (asset && req.method === "GET") {
-        res.setHeader("Content-Type", asset[0]);
-        res.end(asset[1]);
-        return;
-      }
-      const headers = new Headers({ cookie: req.headers.cookie ?? "" });
-      if (req.headers.origin) headers.set("origin", req.headers.origin);
-      const authRoute =
-        path.startsWith("/auth/") ||
-        path.startsWith("/api/auth/") ||
-        [
-          "/register",
-          "/login",
-          "/reset-password",
-          "/reset-password/confirm",
-        ].includes(path);
-      let raw: string | undefined;
-      let body: unknown;
-      if (req.method !== "GET") {
-        if (!apple && req.headers["content-type"] !== "application/json")
-          throw new Failure(415, "CONTENT_TYPE");
-        const chunks: Buffer[] = [];
-        let size = 0;
-        for await (const chunk of req) {
-          size += chunk.length;
-          if (size > 256000) throw new Failure(413, "TOO_LARGE");
-          chunks.push(chunk);
-        }
-        raw = Buffer.concat(chunks).toString();
-        headers.set(
-          "content-type",
-          req.headers["content-type"] ?? "application/json",
-        );
-        if (!authRoute) body = JSON.parse(raw);
-      }
-      if (authRoute) {
-        const response = await identity.route(
-          new Request(origin + path, {
-            headers,
-            body: raw,
-            method: req.method,
-          }),
-          req.socket.remoteAddress ?? "unknown",
-        );
-        await sendAuthResponse(res, response);
-        return;
-      }
-      const { user } = await identity.session(headers);
-      const owner = user.id;
-      if (path === "/projects") {
-        if (req.method === "GET")
-          return send(
-            200,
-            (
-              await db.query(
-                "SELECT id,title FROM projects WHERE owner_id=$1 ORDER BY created_at",
-                [owner],
-              )
-            ).rows,
-          );
-        if (req.method === "POST") {
-          const { title } = z
-            .strictObject({ title: z.string().trim().min(1).max(100) })
-            .parse(body);
-          const id = randomUUID();
-          await db.query(
-            "INSERT INTO projects(id,title,owner_id) VALUES ($1,$2,$3)",
-            [id, title, owner],
-          );
-          return send(201, { id, title });
-        }
-      }
-      const route = path.match(
-        /^\/projects\/([\w-]+)\/storyboard(?:\/(generate|scenes\/([\w-]+)\/regenerate))?$/,
-      );
-      if (!route) throw new Failure(404, "NOT_FOUND");
-      const [, project, suffix, target] = route;
-      const action = suffix
-        ? req.method === "POST"
-          ? target
-            ? "regenerate"
-            : "generate"
-          : null
-        : req.method === "GET"
-          ? "read"
-          : req.method === "PUT"
-            ? "save"
-            : null;
-      if (!action) throw new Failure(405, "METHOD");
-      const allowed = await db.query(
-        "SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2",
-        [project, owner],
-      );
-      if (!allowed.rowCount) throw new Failure(404, "NOT_FOUND");
-      const key = req.headers["idempotency-key"];
-      send(
-        200,
-        await handle(
-          project,
-          action,
-          body,
-          typeof key === "string" ? key : undefined,
-          target,
-          controller.signal,
-        ),
-      );
-    } catch (error) {
-      if (error instanceof Failure)
-        return send(error.status, { error: error.message });
-      if (error instanceof z.ZodError || error instanceof SyntaxError)
-        return send(422, { error: "INVALID_INPUT" });
-      send(500, { error: "SERVER_ERROR" });
+      url = new URL(req.url ?? "/", origin);
+    } catch {
+      throw new Failure(400, "INVALID_URL");
     }
-  },
-)
-  .once("close", stopCleanup)
-  .listen(port, "127.0.0.1", () => console.log(origin));
+    const path = url.pathname;
+    const apple =
+      req.method === "POST" &&
+      path === "/api/auth/callback/apple" &&
+      req.headers.origin === "https://appleid.apple.com";
+    if (
+      url.origin !== origin ||
+      req.headers.host !== url.host ||
+      !isAllowedOrigin(req, origin, apple)
+    )
+      throw new Failure(403, "FORBIDDEN");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (path === "/mode" && req.method === "GET") return send(200, { live });
+    const asset = assets.get(path);
+    if (asset && (req.method === "GET" || req.method === "HEAD")) {
+      res.setHeader("Content-Type", asset[0]);
+      res.setHeader("Content-Length", asset[1].length);
+      res.end(asset[1]);
+      return;
+    }
+    const headers = new Headers({ cookie: req.headers.cookie ?? "" });
+    if (req.headers.origin) headers.set("origin", req.headers.origin);
+    const authRoute =
+      path.startsWith("/auth/") ||
+      path.startsWith("/api/auth/") ||
+      [
+        "/register",
+        "/login",
+        "/reset-password",
+        "/reset-password/confirm",
+      ].includes(path);
+    let raw: string | undefined;
+    let body: unknown;
+    const hasBody =
+      Number(req.headers["content-length"]) > 0 ||
+      req.headers["transfer-encoding"] !== undefined;
+    if (hasBody) {
+      if (req.method === "GET" || req.method === "HEAD")
+        throw new Failure(400, "UNEXPECTED_BODY");
+      const mime = req.headers["content-type"]
+        ?.split(";", 1)[0]
+        .trim()
+        .toLowerCase();
+      if (!apple && mime !== "application/json")
+        throw new Failure(415, "CONTENT_TYPE");
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 256000) throw new Failure(413, "TOO_LARGE");
+        chunks.push(chunk);
+      }
+      raw = Buffer.concat(chunks).toString();
+      headers.set(
+        "content-type",
+        req.headers["content-type"] ?? "application/json",
+      );
+      if (!authRoute && raw.length > 0) body = JSON.parse(raw);
+    }
+    if (authRoute) {
+      const response = await identity.route(
+        new Request(url, {
+          headers,
+          body: raw,
+          method: req.method,
+        }),
+        req.socket.remoteAddress ?? "unknown",
+      );
+      if (response.status >= 500) {
+        const requestId = reportFailure(null, "AUTH_SERVER_ERROR");
+        return send(response.status, { error: "SERVER_ERROR", requestId });
+      }
+      await sendAuthResponse(res, response);
+      return;
+    }
+    const { user } = await identity.session(headers);
+    const owner = user.id;
+    if (path === "/projects") {
+      if (req.method === "GET")
+        return send(
+          200,
+          (
+            await db.query(
+              "SELECT id,title FROM projects WHERE owner_id=$1 ORDER BY created_at",
+              [owner],
+            )
+          ).rows,
+        );
+      if (req.method === "POST") {
+        const { title } = z
+          .strictObject({ title: z.string().trim().min(1).max(100) })
+          .parse(body);
+        const id = randomUUID();
+        await db.query(
+          "INSERT INTO projects(id,title,owner_id) VALUES ($1,$2,$3)",
+          [id, title, owner],
+        );
+        return send(201, { id, title });
+      }
+    }
+    const key = req.headers["idempotency-key"];
+    const response = await storyboardHttp(
+      handle,
+      owner,
+      req.method ?? "",
+      url,
+      body,
+      typeof key === "string" ? key : undefined,
+      controller.signal,
+      deadline,
+    );
+    if (res.destroyed) return;
+    const payload = Buffer.from(await response.arrayBuffer());
+    response.headers.forEach((value, name) => res.setHeader(name, value));
+    res.writeHead(response.status, { "Content-Length": payload.length });
+    res.end(payload);
+  } catch (error) {
+    if (
+      controller.signal.aborted &&
+      error instanceof Error &&
+      error.name === "AbortError"
+    )
+      return;
+    if (error instanceof Failure)
+      return send(error.status, { error: error.message });
+    if (error instanceof z.ZodError || error instanceof SyntaxError)
+      return send(422, { error: "INVALID_INPUT" });
+    const requestId = reportFailure(error, "SERVER_ERROR");
+    send(500, { error: "SERVER_ERROR", requestId });
+  }
+}
+
+let closing = false;
+function shutdown() {
+  if (closing) return;
+  closing = true;
+  stopCleanup();
+  server.close(async () => {
+    try {
+      // Disconnected clients can still have cancellation cleanup in progress.
+      await Promise.allSettled(active);
+      smtp?.close();
+      await db.end();
+    } catch (error) {
+      reportFailure(error, "SHUTDOWN_ERROR");
+      process.exitCode = 1;
+    }
+  });
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

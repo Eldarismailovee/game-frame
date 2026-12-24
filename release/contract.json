@@ -1,6 +1,8 @@
 {
   "promptVersion": "1.0.0",
   "schemaVersion": "1.0.0",
+  "documentVersion": "1.1.0",
+  "sceneSources": ["manual", "ai", "demo", "unknown"],
   "limits": {
     "scenes": [1, 20],
     "durationSec": [1, 60],

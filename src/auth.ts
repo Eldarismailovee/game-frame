@@ -1,10 +1,12 @@
+import { cleanupOperations } from "./operations.ts";
+import { cleanupEvidence } from "./provenance.ts";
 import { betterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
 import { passkey } from "@better-auth/passkey";
 import { hash, verify } from "@node-rs/argon2";
 import { createHmac, randomUUID } from "node:crypto";
 
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import {
   credentials,
@@ -48,11 +50,11 @@ export function deliveryFailure(error: unknown, deliveryId: string) {
   };
 }
 
-function enabledProviders() {
+function enabledProviders(env: NodeJS.ProcessEnv) {
   return (["google", "github", "apple"] as const).filter(
     (name) =>
-      process.env[name.toUpperCase() + "_CLIENT_ID"] &&
-      process.env[name.toUpperCase() + "_CLIENT_SECRET"],
+      env[name.toUpperCase() + "_CLIENT_ID"] &&
+      env[name.toUpperCase() + "_CLIENT_SECRET"],
   );
 }
 
@@ -61,13 +63,14 @@ export function authConfig(
   origin: string,
   secret: string,
   mail?: Mail,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
-  const providers = enabledProviders();
+  const providers = enabledProviders(env);
   function social(name: Provider, scope: string[]) {
     if (!providers.includes(name)) return undefined;
     return {
-      clientId: process.env[name.toUpperCase() + "_CLIENT_ID"]!,
-      clientSecret: process.env[name.toUpperCase() + "_CLIENT_SECRET"]!,
+      clientId: env[name.toUpperCase() + "_CLIENT_ID"]!,
+      clientSecret: env[name.toUpperCase() + "_CLIENT_SECRET"]!,
       disableDefaultScope: true,
       scope,
       includeGrantedScopes: false,
@@ -169,6 +172,8 @@ export function startLimitCleanup(db: Pool) {
     running = true;
     try {
       await db.query("DELETE FROM auth_limits WHERE expires <= now()");
+      await cleanupEvidence(db);
+      await cleanupOperations(db);
     } catch {
       console.warn("AUTH_LIMIT_CLEANUP_FAILED");
     } finally {
@@ -184,9 +189,13 @@ export function createAuth(
   origin: string,
   secret: string,
   mail?: Mail,
+  {
+    env = process.env,
+    limitDb = db,
+  }: { env?: NodeJS.ProcessEnv; limitDb?: Pool | PoolClient } = {},
 ) {
-  const config = authConfig(db, origin, secret, mail);
-  const providers = enabledProviders();
+  const config = authConfig(db, origin, secret, mail, env);
+  const providers = enabledProviders(env);
   const auth = betterAuth(config);
   async function limit(route: string, ip: string, address?: string) {
     const keys = ["ip:" + ip];
@@ -198,7 +207,7 @@ export function createAuth(
           .digest("hex"),
       )
       .sort();
-    const { rows } = await db.query(
+    const { rows } = await limitDb.query(
       `INSERT INTO auth_limits AS a(bucket,attempts,expires)
       SELECT bucket,1,now()+interval '60 seconds' FROM unnest($1::text[]) bucket
       ON CONFLICT (bucket) DO UPDATE SET
@@ -264,7 +273,8 @@ export function createAuth(
     }
     if (req.method !== "POST" || req.headers.get("origin") !== origin)
       throw new Failure(403, "FORBIDDEN");
-    const body = await req.json();
+    const raw = await req.text();
+    const body = raw.length ? JSON.parse(raw) : {};
     if (
       [
         "/register",
@@ -329,7 +339,7 @@ export function createAuth(
           [user.id],
         );
         const input = credential.rowCount
-          ? { password: currentPassword.parse(body.password) }
+          ? { password: currentPassword.parse(body?.password) }
           : {};
         return result(await call("delete-user", input), "DELETE_FAILED");
       }
@@ -342,7 +352,7 @@ export function createAuth(
           return call("passkey/generate-register-options");
         return result(
           await call("passkey/verify-registration", {
-            response: body.response,
+            response: body?.response,
           }),
         );
       }
@@ -353,7 +363,7 @@ export function createAuth(
         await limit(path, ip);
         return result(
           await call("passkey/verify-authentication", {
-            response: body.response,
+            response: body?.response,
           }),
         );
       default:
