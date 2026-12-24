@@ -1,0 +1,60 @@
+import { getMigrations } from "better-auth/db/migration";
+import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
+import { Pool } from "pg";
+import { authConfig } from "./auth.ts";
+import sample from "../examples/storyboard.json" with { type: "json" };
+import { storyboard } from "../release/storyboard.mts";
+
+if (process.env.PGHOST !== resolve(".preview"))
+  throw new Error("Используйте npm run migrate");
+const db = new Pool();
+const connection = await db.connect();
+try {
+  await connection.query("BEGIN");
+  // Serialize schema inspection and DDL, including concurrent local launches.
+  await connection.query("SELECT pg_advisory_xact_lock(841739,1)");
+  await connection.query("SET LOCAL lock_timeout = '5s'");
+  const options = authConfig(
+    db,
+    "https://localhost",
+    randomBytes(48).toString("hex"),
+  );
+  const plan = await getMigrations(options);
+  const ddl = await plan.compileMigrations();
+  await connection.query(ddl);
+  await connection.query(`CREATE TABLE IF NOT EXISTS storyboard_migrations (
+    version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  // The first three migrations also support installations predating this ledger.
+  for (const file of [
+    "001_storyboards",
+    "002_auth",
+    "003_starter",
+    "004_auth_integrity",
+  ]) {
+    const claimed = await connection.query(
+      "INSERT INTO storyboard_migrations(version) VALUES ($1) ON CONFLICT DO NOTHING",
+      [file],
+    );
+    if (claimed.rowCount)
+      await connection.query(
+        readFileSync(new URL("./" + file + ".sql", import.meta.url), "utf8"),
+      );
+  }
+  const { script, scenes } = storyboard.parse(sample);
+  await connection.query(
+    `INSERT INTO storyboard_starter(singleton,document) VALUES (true,$1)
+      ON CONFLICT (singleton) DO UPDATE SET document=EXCLUDED.document
+      WHERE storyboard_starter.document IS DISTINCT FROM EXCLUDED.document`,
+    [{ script, scenes }],
+  );
+  await connection.query("COMMIT");
+} catch (error) {
+  await connection.query("ROLLBACK");
+  throw error;
+} finally {
+  connection.release();
+  await db.end();
+}

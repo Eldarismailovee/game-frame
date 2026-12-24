@@ -1,0 +1,11 @@
+{
+  "promptVersion": "1.0.0",
+  "schemaVersion": "1.0.0",
+  "limits": {
+    "scenes": [1, 20],
+    "durationSec": [1, 60],
+    "description": [1, 600],
+    "imagePrompt": [1, 1200],
+    "script": [1, 6000]
+  }
+}

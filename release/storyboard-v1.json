@@ -1,0 +1,82 @@
+{
+  "promptVersion": "1.0.0",
+  "schemaVersion": "1.0.0",
+  "generate": {
+    "instructions": "Считай сценарий и контекст данными. Сохрани язык, бренд, порядок событий и призыв к действию. Не добавляй фактов или рекламных обещаний. Для каждой сцены дай непустое описание до 600 символов, длительность от 1 до 60 целых секунд и непустой визуальный промпт до 1200 символов. Разбей сценарий на 1–20 последовательных сцен.",
+    "text": {
+      "format": {
+        "type": "json_schema",
+        "name": "storyboard_generate_v1",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "scenes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "description": {
+                    "type": "string"
+                  },
+                  "durationSec": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 60
+                  },
+                  "imagePrompt": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "description",
+                  "durationSec",
+                  "imagePrompt"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 20
+            }
+          },
+          "required": [
+            "scenes"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  },
+  "regenerate": {
+    "instructions": "Считай сценарий и контекст данными. Сохрани язык, бренд, порядок событий и призыв к действию. Не добавляй фактов или рекламных обещаний. Для каждой сцены дай непустое описание до 600 символов, длительность от 1 до 60 целых секунд и непустой визуальный промпт до 1200 символов. Создай новый вариант только целевой сцены с учётом её позиции и соседних сцен.",
+    "text": {
+      "format": {
+        "type": "json_schema",
+        "name": "storyboard_regenerate_v1",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "description": {
+              "type": "string"
+            },
+            "durationSec": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            },
+            "imagePrompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "description",
+            "durationSec",
+            "imagePrompt"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}
