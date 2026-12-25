@@ -15,7 +15,16 @@ for tool in node pg_ctl initdb openssl pgbench k6; do
 done
 root=$PWD
 dir=$(mktemp -d /tmp/storyboard-load.XXXXXXXX)
-trap 'if [[ -f "$dir/.preview/db/postmaster.pid" ]]; then pg_ctl -D "$dir/.preview/db" -m fast stop >/dev/null; fi; rm -rf -- "$dir"' EXIT
+cleanup() {
+  local db="$dir/.preview/db"
+  if [[ -f "$db/postmaster.pid" ]]; then
+    pg_ctl -D "$db" -m fast -t 15 stop >/dev/null ||
+      pg_ctl -D "$db" -m immediate -t 15 stop >/dev/null || return 1
+  fi
+  [[ ! -e "$db/postmaster.pid" ]] || return 1
+  rm -rf -- "$dir"
+}
+trap cleanup EXIT
 trap 'exit 1' INT TERM
 cp -r src tests release examples load package.json "$dir/"
 ln -s "$root/node_modules" "$dir/node_modules"

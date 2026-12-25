@@ -161,6 +161,8 @@ async function sql(seconds: number) {
           const before = await snapshot(db);
           const end = monitor(db, () => {});
           const files = profile === "mix" ? ["read", "save"] : [profile];
+          // Bound audit growth on small tmpfs mounts for the long write profiles.
+          const rateLimit = seconds === 180 && profile !== "read" ? 1500 : null;
           const child = spawn(
             "pgbench",
             [
@@ -171,6 +173,7 @@ async function sql(seconds: number) {
               String(clients),
               "-T",
               String(seconds),
+              ...(rateLimit ? ["-R", String(rateLimit)] : []),
               ...files.flatMap((f) => ["-f", "load/sql/" + f + ".sql"]),
               "s6_copy",
             ],
@@ -183,7 +186,7 @@ async function sql(seconds: number) {
           child.stderr.resume();
           const space = setInterval(() => {
             const disk = statfsSync(".");
-            if (disk.bavail * disk.bsize < 1024 ** 3) child.kill("SIGTERM");
+            if (disk.bavail * disk.bsize < 4 * 1024 ** 3) child.kill("SIGTERM");
           }, 1000);
           const [code] = await once(child, "exit");
           clearInterval(space);
@@ -216,6 +219,7 @@ async function sql(seconds: number) {
               profile,
               clients,
               seconds,
+              rateLimit,
               tps,
               latencyMs,
               deadlocks,
