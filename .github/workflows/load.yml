@@ -1,0 +1,67 @@
+name: Isolated load test
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Reviewed full commit SHA on main
+        type: string
+        required: true
+      profile:
+        description: Isolated profile
+        type: choice
+        options: [baseline, quick, smoke, normal, contention, slow_sdk, step, sql, all, selftest]
+        required: true
+        default: baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storyboard-load
+  cancel-in-progress: false
+
+jobs:
+  load:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && inputs.reviewed_sha == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      S6_STAND: shared
+      PROFILE: ${{ inputs.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Verify local tools
+        shell: bash
+        run: |
+          if [[ ! -x /usr/lib/postgresql/18/bin/pgbench ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-18 postgresql-client-18
+          fi
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o k6.tgz https://github.com/grafana/k6/releases/download/v2.4.0/k6-v2.4.0-linux-amd64.tar.gz
+          echo '5a5ecf23529ccf93135bc7e5b0c1cd5126ecf5f2672e22eed1556a0ab74abb87  k6.tgz' | sha256sum -c -
+          tar -xzf k6.tgz
+          echo "$RUNNER_TEMP/k6-v2.4.0-linux-amd64" >> "$GITHUB_PATH"
+      - name: Validate harness
+        shell: bash
+        run: |
+          npm ci
+          node_modules/.bin/tsc -p load
+          node_modules/.bin/eslint load/*.ts --max-warnings 0
+          node_modules/.bin/prettier --check load/*.ts load/api.js
+          node --test load/safety.test.ts
+      - name: Verify emergency stop and run selected profile
+        shell: bash
+        run: |
+          bash load/run.sh selftest
+          if [[ "$PROFILE" != selftest ]]; then
+            bash load/run.sh "$PROFILE" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
