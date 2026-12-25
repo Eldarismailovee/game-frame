@@ -3,3 +3,6 @@ dist/
 .preview/
 .env*
 __pycache__/
+
+# Local editor locks
+.~lock.*#
