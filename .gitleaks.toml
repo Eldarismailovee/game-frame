@@ -1,0 +1,9 @@
+title = "Storyboard"
+[extend]
+useDefault = true
+
+[[rules]]
+id = "storyboard-ci-canary"
+description = "Synthetic CI marker"
+regex = '\bSBCI_[a-f0-9]{40}\b'
+keywords = ["SBCI_"]
