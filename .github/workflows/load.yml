@@ -40,10 +40,7 @@ jobs:
       - name: Verify local tools
         shell: bash
         run: |
-          if [[ ! -x /usr/lib/postgresql/18/bin/pgbench ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y postgresql-18 postgresql-client-18
-          fi
+          bash scripts/pg18.sh
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
           cd "$RUNNER_TEMP"
           curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o k6.tgz https://github.com/grafana/k6/releases/download/v2.4.0/k6-v2.4.0-linux-amd64.tar.gz

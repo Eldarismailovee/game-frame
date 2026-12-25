@@ -5,8 +5,7 @@ export PGHOST="$PWD/.preview" PGDATABASE=postgres
 export STORYBOARD_FREE_TEST_CONFIRMED=no
 unset OPENAI_API_KEY SMTP_URL MAIL_FROM
 if [[ ! -x /usr/lib/postgresql/18/bin/initdb ]] && ! command -v initdb >/dev/null; then
-  sudo apt-get update -qq
-  sudo apt-get install -y postgresql-18
+  bash scripts/pg18.sh
 fi
 export PATH="/usr/lib/postgresql/18/bin:$PATH"
 initdb --version | grep ' 18\.'
