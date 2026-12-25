@@ -72,7 +72,7 @@ npm start
 
 ## Проверки
 
-[GitHub Actions и обновление ZIP](docs/ci.md) · [ESLint 10 и совместимость](docs/pr-a-s1.md) · [Изолированная нагрузка](docs/load.md). В CI отдельно проверяются оба режима жалоб и повторное применение миграций 001–008.
+[GitHub Actions и обновление ZIP](docs/ci.md) · [ESLint 10 и совместимость](docs/pr-a-s1.md) · [Изолированная нагрузка](docs/load.md) · [Замеры k6 и pgbench](docs/load-full.md). В CI отдельно проверяются оба режима жалоб и повторное применение миграций 001–008.
 
 [Первый запуск GitHub Actions и пересборка ZIP](docs/ci.md).
 См. также [нагрузочные профили S6](docs/load.md) и [базовый замер](docs/load-baseline.md).

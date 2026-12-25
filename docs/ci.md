@@ -1,6 +1,20 @@
 # PR B. Первый запуск CI
 
-## Порядок включения
+## Что проверено на GitHub 25 декабря 2026
+
+[PR №2](https://github.com/Eldarismailovee/game-frame/pull/2) добавил доверенные проверки. В [PR №3](https://github.com/Eldarismailovee/game-frame/pull/3) первый запуск обнаружил отсутствие пакета PostgreSQL 18 на Ubuntu 24.04. [Установщик](../scripts/pg18.sh) подключает [официальный репозиторий PGDG](https://www.postgresql.org/download/linux/ubuntu/) с проверкой отпечатка ключа только на временном GitHub-hosted runner. [Повторная проверка PR](https://github.com/Eldarismailovee/game-frame/actions/runs/51752147022) и [проверка main](https://github.com/Eldarismailovee/game-frame/actions/runs/51759726521) прошли. В обоих случаях выполнены policy, quality, integration, browser с каждым значением флага и required.
+
+Защита main требует актуальной ветки и статуса required от GitHub Actions (app ID 15368), распространяется на администраторов и запрещает force push и удаление. Обязательное независимое ревью изменений самого workflow не настроено. До назначения сопровождающего проверять такие изменения вручную.
+
+| Закрытый тестовый PR | Сработавшая проверка | required |
+|---|---|---|
+| [№4](https://github.com/Eldarismailovee/game-frame/actions/runs/51760299395) | Удалённый в следующем коммите синтетический маркер найден в истории. Значение скрыто в журнале | failure |
+| [№5](https://github.com/Eldarismailovee/game-frame/actions/runs/51760305685) | Посторонняя запись ZIP | failure |
+| [№6](https://github.com/Eldarismailovee/game-frame/actions/runs/51760309650) | Расхождение devDependencies и lock-файла | failure |
+| [№7](https://github.com/Eldarismailovee/game-frame/actions/runs/51760315781) | Правка только lock-файла с пересборкой ZIP | failure |
+| [№8](https://github.com/Eldarismailovee/game-frame/actions/runs/51760322316) | Пропуск integration при успешных policy и quality | failure |
+
+## Порядок включения в новом репозитории
 
 1. Базовый [PR №2](https://github.com/Eldarismailovee/game-frame/pull/2) включает ESLint 10 и политику поверх миграций 001–006. Миграции 007–008 и workflow идут следующим PR.
 2. **Первый PR без workflow.** Отдельно проверить и принять в main каталог scripts, .gitleaks.toml и пересобранные ZIP. Проверяющий сверяет код проверок, список поставляемых путей и контрольные суммы Gitleaks. На этом шаге выполнить полный исторический скан чистого клона из доверенной копии Gitleaks 8.30.1. Пример команды для уже проверенного конфига в корне клона
@@ -58,4 +72,4 @@ PORT=4361 STORYBOARD_REPORTS_ENABLED=false bash scripts/cluster.sh browser
 PORT=4362 STORYBOARD_REPORTS_ENABLED=true bash scripts/cluster.sh browser
 ```
 
-Для проверки отказов использовать изолированный репозиторий без remote. Проверять отрицательные изменения на отдельных ветках от main. В случае рассинхронизации или lock-only пересобрать ZIP из тестового дерева, чтобы проверить именно отказ проверки зависимостей. Для секрета использовать только случайный синтетический маркер из scripts/test_gitleaks.py. Значение маркера не включать в отчёт. Скрипт scripts/test_required.py воспроизводит последний shell-шаг при успехе, ошибке, пропуске, отмене и отсутствии результата каждой зависимости. Планирование заданий и видимость статуса на GitHub проверяются после публикации.
+Для проверки отказов использовать изолированный репозиторий без remote. Проверять отрицательные изменения на отдельных ветках от main. В случае рассинхронизации или lock-only пересобрать ZIP из тестового дерева, чтобы проверить именно отказ проверки зависимостей. Для секрета использовать только случайный синтетический маркер из scripts/test_gitleaks.py. Значение маркера не включать в отчёт. Скрипт scripts/test_required.py воспроизводит последний shell-шаг при успехе, ошибке, пропуске, отмене и отсутствии результата каждой зависимости. При повторной проверке на GitHub создавать временные PR с синтетическими данными и закрывать их без слияния.
