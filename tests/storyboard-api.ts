@@ -17,11 +17,13 @@ export async function checkStoryboardApi(
   const url = base + "/projects/" + (await create.json()).id + "/storyboard";
   const key = randomUUID();
   const generateRequest = {
-    headers: { ...headers, "Idempotency-Key": key },
+    headers: { ...headers, "Idempotency-Key": key, "X-Request-Id": key },
     data: { script: "API QA" },
   };
   const generate = await api.post(url + "/generate", generateRequest);
   assert.equal(generate.status(), 200);
+  const requestId = generate.headers()["x-request-id"];
+  assert.ok(requestId && requestId !== key);
   const operationId = generate.headers()["storyboard-operation-id"];
   assert.ok(operationId);
   const board = storyboard.parse(await generate.json());
@@ -34,7 +36,18 @@ export async function checkStoryboardApi(
     status: "SUCCEEDED",
     result: board,
   });
-  assert.equal((await api.get(operationsUrl)).status(), 422);
+  const invalid = await api.get(operationsUrl);
+  assert.equal(invalid.status(), 422);
+  assert.equal(
+    new Set(
+      [
+        requestId,
+        recovered.headers()["x-request-id"],
+        invalid.headers()["x-request-id"],
+      ].filter(Boolean),
+    ).size,
+    3,
+  );
   assert.equal(
     (
       await api.get(operationsUrl, {

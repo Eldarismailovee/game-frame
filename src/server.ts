@@ -1,3 +1,10 @@
+import {
+  auditSigner,
+  reportFailure,
+  requestTrace,
+  httpRecorder,
+  type RequestTrace,
+} from "./telemetry.ts";
 import { storyboardHttp } from "./storyboard-http.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:https";
@@ -5,7 +12,7 @@ import { sendAuthResponse } from "./auth-response.ts";
 import { createAuth, startLimitCleanup } from "./auth.ts";
 import nodemailer from "nodemailer";
 import { readFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { z } from "zod";
 import { service } from "./service.ts";
@@ -22,33 +29,6 @@ function isAllowedOrigin(req: IncomingMessage, origin: string, apple: boolean) {
     req.headers.origin === undefined &&
     ["GET", "HEAD"].includes(req.method ?? "")
   );
-}
-
-function reportFailure(error: unknown, event: string) {
-  const requestId = randomUUID();
-  const code =
-    error && typeof error === "object" && "code" in error ? error.code : null;
-  const known = [
-    "ECONNREFUSED",
-    "ECONNRESET",
-    "ETIMEDOUT",
-    "ENOTFOUND",
-    "ENOENT",
-    "53300",
-    "57P01",
-    "42P01",
-    "42703",
-    "23503",
-    "23505",
-    "40P01",
-    "57014",
-  ];
-  console.error({
-    event,
-    requestId,
-    code: typeof code === "string" && known.includes(code) ? code : "UNKNOWN",
-  });
-  return requestId;
 }
 
 const db = new Pool();
@@ -138,10 +118,29 @@ function configuredGenerator() {
     },
   );
 }
+const authSecret =
+  process.env.BETTER_AUTH_SECRET ??
+  readFileSync(
+    process.env.AUTH_SECRET_PATH ?? ".preview/auth-secret",
+    "utf8",
+  ).trim();
+const auditKey = process.env.STORYBOARD_AUDIT_KEY;
+const auditVersion = process.env.STORYBOARD_AUDIT_KEY_VERSION;
+if ((auditKey === undefined) !== (auditVersion === undefined))
+  throw new Error("INVALID_AUDIT_CONFIG");
+// Local preview derives a dedicated key. Deployments can rotate it independently.
+const audit = auditSigner(
+  auditKey ??
+    createHmac("sha256", authSecret)
+      .update("storyboard/audit/local-v1")
+      .digest("hex"),
+  auditVersion ?? "local-v1",
+);
 const handle = service(
   db,
   live ? configuredGenerator() : demo,
   live ? "ai" : "demo",
+  audit,
 );
 const requestTimeout = z.coerce
   .number()
@@ -160,11 +159,7 @@ const smtp =
 const identity = createAuth(
   db,
   origin,
-  process.env.BETTER_AUTH_SECRET ??
-    readFileSync(
-      process.env.AUTH_SECRET_PATH ?? ".preview/auth-secret",
-      "utf8",
-    ).trim(),
+  authSecret,
   smtp
     ? async (to, link) => {
         await smtp.sendMail({
@@ -189,7 +184,8 @@ const assets = new Map([
     ] as const,
   ],
 ]);
-const stopCleanup = startLimitCleanup(db);
+const http = httpRecorder(db);
+const stopCleanup = startLimitCleanup(db, http.flush);
 const active = new Set<Promise<void>>();
 const server = createServer(
   {
@@ -197,20 +193,28 @@ const server = createServer(
     cert: readFileSync(process.env.TLS_CERT_PATH ?? ".preview/localhost.crt"),
   },
   (req, res) => {
-    const task = serve(req, res);
+    const trace = requestTrace();
+    res.setHeader("X-Request-Id", trace.requestId);
+    http.watch(res, req.method ?? "", trace);
+    const task = serve(req, res, trace);
     active.add(task);
     task
       .catch((error) => {
-        reportFailure(error, "RESPONSE_ERROR");
+        reportFailure(error, "RESPONSE_ERROR", trace.requestId);
         res.destroy();
       })
       .finally(() => active.delete(task));
   },
 ).listen(port, process.env.LISTEN_HOST ?? "127.0.0.1", () =>
-  console.log(origin),
+  console.log("SERVER_READY"),
 );
 
-async function serve(req: IncomingMessage, res: ServerResponse) {
+async function serve(
+  req: IncomingMessage,
+  res: ServerResponse,
+  trace: RequestTrace,
+) {
+  const { requestId } = trace;
   const deadline = performance.now() + requestTimeout;
   const controller = new AbortController();
   // IncomingMessage closes on normal body completion too. Watch the response instead.
@@ -251,7 +255,8 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
     )
       throw new Failure(403, "FORBIDDEN");
     res.setHeader("Referrer-Policy", "no-referrer");
-    if (path === "/mode" && req.method === "GET") return send(200, { live });
+    if (path === "/mode" && req.method === "GET")
+      return send(200, { live });
     const asset = assets.get(path);
     if (asset && (req.method === "GET" || req.method === "HEAD")) {
       res.setHeader("Content-Type", asset[0]);
@@ -308,7 +313,7 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
         req.socket.remoteAddress ?? "unknown",
       );
       if (response.status >= 500) {
-        const requestId = reportFailure(null, "AUTH_SERVER_ERROR");
+        reportFailure(null, "AUTH_SERVER_ERROR", requestId);
         return send(response.status, { error: "SERVER_ERROR", requestId });
       }
       await sendAuthResponse(res, response);
@@ -349,6 +354,7 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
       typeof key === "string" ? key : undefined,
       controller.signal,
       deadline,
+      trace,
     );
     if (res.destroyed) return;
     const payload = Buffer.from(await response.arrayBuffer());
@@ -366,7 +372,7 @@ async function serve(req: IncomingMessage, res: ServerResponse) {
       return send(error.status, { error: error.message });
     if (error instanceof z.ZodError || error instanceof SyntaxError)
       return send(422, { error: "INVALID_INPUT" });
-    const requestId = reportFailure(error, "SERVER_ERROR");
+    reportFailure(error, "SERVER_ERROR", requestId);
     send(500, { error: "SERVER_ERROR", requestId });
   }
 }
@@ -382,6 +388,7 @@ function shutdown() {
       await Promise.allSettled(active);
       smtp?.close();
       await db.end();
+      http.flush();
     } catch (error) {
       reportFailure(error, "SHUTDOWN_ERROR");
       process.exitCode = 1;

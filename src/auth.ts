@@ -1,3 +1,4 @@
+import { cleanupTelemetry } from "./telemetry.ts";
 import { cleanupOperations } from "./operations.ts";
 import { cleanupEvidence } from "./provenance.ts";
 import { betterAuth } from "better-auth";
@@ -165,7 +166,7 @@ export function authConfig(
   } satisfies BetterAuthOptions;
 }
 
-export function startLimitCleanup(db: Pool) {
+export function startLimitCleanup(db: Pool, flush?: () => void) {
   let running = false;
   const timer = setInterval(async () => {
     if (running) return;
@@ -174,14 +175,32 @@ export function startLimitCleanup(db: Pool) {
       await db.query("DELETE FROM auth_limits WHERE expires <= now()");
       await cleanupEvidence(db);
       await cleanupOperations(db);
+      await cleanupTelemetry(db);
     } catch {
       console.warn("AUTH_LIMIT_CLEANUP_FAILED");
     } finally {
+      flush?.();
       running = false;
     }
   }, 60_000);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+export async function enforceLimit(
+  limitDb: Pool | PoolClient,
+  buckets: string[],
+) {
+  const { rows } = await limitDb.query(
+    `INSERT INTO auth_limits AS a(bucket,attempts,expires)
+      SELECT bucket,1,now()+interval '60 seconds' FROM unnest($1::text[]) bucket
+      ON CONFLICT (bucket) DO UPDATE SET
+        attempts=CASE WHEN a.expires<=now() THEN 1 ELSE a.attempts+1 END,
+        expires=CASE WHEN a.expires<=now() THEN EXCLUDED.expires ELSE a.expires END
+      RETURNING attempts`,
+    [buckets],
+  );
+  if (rows.some((r) => r.attempts > 8)) throw new Failure(429, "RATE_LIMIT");
 }
 
 export function createAuth(
@@ -207,16 +226,7 @@ export function createAuth(
           .digest("hex"),
       )
       .sort();
-    const { rows } = await limitDb.query(
-      `INSERT INTO auth_limits AS a(bucket,attempts,expires)
-      SELECT bucket,1,now()+interval '60 seconds' FROM unnest($1::text[]) bucket
-      ON CONFLICT (bucket) DO UPDATE SET
-        attempts=CASE WHEN a.expires<=now() THEN 1 ELSE a.attempts+1 END,
-        expires=CASE WHEN a.expires<=now() THEN EXCLUDED.expires ELSE a.expires END
-      RETURNING attempts`,
-      [buckets],
-    );
-    if (rows.some((r) => r.attempts > 8)) throw new Failure(429, "RATE_LIMIT");
+    await enforceLimit(limitDb, buckets);
   }
   async function session(headers: Headers) {
     const data = await auth.api.getSession({ headers });

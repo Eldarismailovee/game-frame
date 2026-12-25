@@ -1,3 +1,4 @@
+import type { Signer } from "./telemetry.ts";
 import { createHash } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import type { z } from "zod";
@@ -149,6 +150,8 @@ export async function saveDocument(
   project: string,
   current: Document | null,
   body: unknown,
+  signer: Signer,
+  requestId: string,
 ) {
   const board = putStoryboard.parse(body);
   checkComposition(current, board);
@@ -177,6 +180,33 @@ export async function saveDocument(
      ON CONFLICT(project_id,scene_id) DO UPDATE SET source=excluded.source,
        operation_id=excluded.operation_id,edited_manually=excluded.edited_manually,revision=excluded.revision`,
     [project, provenance, revision + 1],
+  );
+  // No content goes into the audit query. Historical links survive edits and removals.
+  const signatures = Object.fromEntries(
+    scenes.map(({ id, description, durationSec, imagePrompt }) => [
+      id,
+      signer.sign(
+        "scene",
+        JSON.stringify([id, description, durationSec, imagePrompt]),
+      ),
+    ]),
+  );
+  await db.query(
+    `INSERT INTO storyboard_put_audit
+    (project_id,revision,scene_id,operation_id,request_id,prompt_version,schema_version,bundle_sha256,
+      hmac_version,script_hmac,scene_hmac)
+    SELECT o.project_id,o.revision,o.scene_id,o.operation_id,$3,m.prompt_version,m.schema_version,m.bundle_sha256,
+      $4,$5,($6::jsonb)->>o.scene_id::text
+    FROM storyboard_scene_origins o LEFT JOIN storyboard_operation_metrics m USING(operation_id)
+    WHERE o.project_id=$1 AND o.revision=$2`,
+    [
+      project,
+      revision + 1,
+      requestId,
+      signer.version,
+      signer.sign("script", script),
+      signatures,
+    ],
   );
   return storyboardResponse.parse({
     ...document,

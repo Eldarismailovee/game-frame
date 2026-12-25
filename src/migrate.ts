@@ -35,6 +35,7 @@ try {
     "004_auth_integrity",
     "005_scene_provenance",
     "006_storyboard_operations",
+    "007_storyboard_telemetry",
   ]) {
     const claimed = await connection.query(
       "INSERT INTO storyboard_migrations(version) VALUES ($1) ON CONFLICT DO NOTHING",

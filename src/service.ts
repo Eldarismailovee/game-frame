@@ -1,3 +1,11 @@
+import {
+  auditSigner,
+  CallMetrics,
+  category,
+  logEvent,
+  requestTrace,
+  type RequestTrace,
+} from "./telemetry.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
@@ -11,7 +19,7 @@ import { checkComposition, readDocument, saveDocument } from "./provenance.ts";
 import { reserve, lookup, finish, replay, type Outcome } from "./operations.ts";
 import { Failure, type Generator } from "./model.ts";
 
-async function withOwnedProject<T>(
+export async function withOwnedProject<T>(
   pool: Pool,
   owner: string,
   project: string,
@@ -85,6 +93,7 @@ export function service(
   pool: Pool,
   generate: Generator,
   source: "ai" | "demo" = "demo",
+  signer = auditSigner(randomUUID(), "ephemeral"),
 ) {
   return async (
     owner: string,
@@ -97,10 +106,16 @@ export function service(
     signal?: AbortSignal,
     onOperation?: (id: string, source?: "ai" | "demo") => void,
     externalDeadline = Infinity,
+    trace: RequestTrace = requestTrace(),
   ) => {
     const owned = <T>(work: (client: PoolClient) => Promise<T>) =>
       withOwnedProject(pool, owner, project, work);
     const prepared = await owned(async (db) => {
+      trace.project = project;
+      trace.action = action;
+      if (action === "save") trace.kind = "save";
+      if (["operations", "read", "recover"].includes(action))
+        trace.kind = "read";
       if (action === "operations") {
         const operation = await lookup(
           db,
@@ -118,7 +133,15 @@ export function service(
             result: current ?? (await recoverDraft(db, project, owner)),
           };
         return {
-          result: await saveDocument(db, owner, project, current, body),
+          result: await saveDocument(
+            db,
+            owner,
+            project,
+            current,
+            body,
+            signer,
+            trace.requestId,
+          ),
         };
       }
       const requestKey = z.uuidv4().toLowerCase().parse(key);
@@ -142,6 +165,14 @@ export function service(
         requestKey,
         fingerprint,
         externalDeadline,
+        {
+          requestId: trace.requestId,
+          action,
+          source,
+          revision: board?.revision ?? 0,
+          model: generate.requestedModel,
+          hmacVersion: signer.version,
+        },
       );
       // Replays are independent of subsequent changes to the saved document.
       if (!claim)
@@ -168,18 +199,26 @@ export function service(
     if ("result" in prepared) return prepared.result;
     if (prepared.operation) {
       const { source: provider, ...operation } = prepared.operation;
+      trace.operationId = operation.operationId;
+      if (action !== "operations") trace.kind = "replay";
       onOperation?.(operation.operationId, provider);
+      if (operation.status === "SUCCEEDED" && !operation.result)
+        throw new Failure(410, "RESULT_EXPIRED");
       return action === "operations" ? operation : replay(operation);
     }
     const { claim, input } = prepared;
+    trace.operationId = claim.operationId;
+    trace.kind = "new";
+    const metrics = new CallMetrics(signer);
     onOperation?.(claim.operationId, source);
     // No transaction or pool connection is held across the provider call.
     let outcome: Outcome;
     if (signal?.aborted || performance.now() >= claim.deadline) {
+      metrics.failure = "not_sent";
       outcome = { status: "FAILED", failure: new Failure(504, "NOT_SENT") };
     } else {
       try {
-        const raw = await generate(input, signal, claim.deadline);
+        const raw = await generate(input, signal, claim.deadline, metrics);
         const parsed = (input.target ? scene : generation).safeParse(raw);
         if (!parsed.success) throw new Failure(502, "INVALID_OUTPUT");
         const output = parsed.data;
@@ -193,9 +232,12 @@ export function service(
             : { ...output, id: input.target!.id };
         outcome = { status: "SUCCEEDED", result, source };
       } catch (error) {
+        metrics.failure = category(
+          error instanceof Failure ? error.message : "provider_error",
+        );
         if (
           error instanceof Failure &&
-          !["TIMEOUT", "CANCELLED", "PROVIDER_ERROR"].includes(error.message)
+          !["timeout", "cancelled", "provider_error"].includes(metrics.failure)
         ) {
           outcome = { status: "FAILED", failure: error };
         } else {
@@ -210,6 +252,20 @@ export function service(
       }
     }
     // Throw public errors only after committing the terminal state.
-    return replay(await owned((db) => finish(db, claim, outcome)));
+    const { operation, finalized } = await owned((db) =>
+      finish(db, claim, outcome, metrics),
+    );
+    if (finalized && source === "ai")
+      logEvent({
+        event: "GENERATION",
+        requestId: trace.requestId,
+        operationId: claim.operationId,
+        status: outcome.status,
+        category: metrics.failure,
+        sdkMs: metrics.sdkMs,
+        inputTokens: metrics.inputTokens,
+        outputTokens: metrics.outputTokens,
+      });
+    return replay(operation);
   };
 }
