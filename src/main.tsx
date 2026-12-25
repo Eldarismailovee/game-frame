@@ -1,3 +1,4 @@
+import { SceneReportButton } from "./scene-report-button.tsx";
 import { Access } from "./account.tsx";
 import React, { useState, useEffect, useRef, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
@@ -100,6 +101,7 @@ function App({ account }: { account: (dirty: boolean) => React.ReactNode }) {
   const [prompt, ask] = useState<Confirmation>();
   const [reload, setReload] = useState(0);
   const [live, setLive] = useState(false);
+  const [reportsEnabled, setReportsEnabled] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [id, setId] = useState("");
   const [error, setError] = useState("");
@@ -111,13 +113,14 @@ function App({ account }: { account: (dirty: boolean) => React.ReactNode }) {
   useEffect(() => {
     Promise.all([
       request<Project[]>("/projects"),
-      request<{ live: boolean }>("/mode"),
+      request<{ live: boolean; reportsEnabled: boolean }>("/mode"),
     ])
       .then(([data, mode]) => {
         const pending = recall();
         if (pending && !data.some((p) => p.id === pending.project))
           remember(null);
         setLive(mode.live);
+        setReportsEnabled(mode.reportsEnabled === true);
         setProjects(data);
         setId(
           data.find((p) => p.id === location.hash.slice(1))?.id ??
@@ -271,6 +274,7 @@ function App({ account }: { account: (dirty: boolean) => React.ReactNode }) {
         {id && (
           <Workspace
             live={live}
+            reportsEnabled={reportsEnabled}
             key={id + ":" + reload}
             ask={ask}
             refresh={() =>
@@ -297,10 +301,12 @@ function Workspace({
   dirty,
   mark,
   live,
+  reportsEnabled,
 }: {
   ask: (prompt: Confirmation) => void;
   refresh: () => void;
   live: boolean;
+  reportsEnabled: boolean;
   project: string;
   dirty: boolean;
   mark: (v: boolean) => void;
@@ -961,6 +967,17 @@ function Workspace({
                   {origin.editedManually && origin.source !== "manual" && (
                     <span>Изменено вручную</span>
                   )}
+                  {reportsEnabled &&
+                    origin.source === "ai" &&
+                    origin.operationId && (
+                      <SceneReportButton
+                        key={origin.operationId}
+                        base={base}
+                        sceneId={card.id}
+                        operationId={origin.operationId}
+                        disabled={locked}
+                      />
+                    )}
                 </div>
                 <label>
                   Описание

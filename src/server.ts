@@ -1,3 +1,4 @@
+import { createSceneReports } from "./scene-reports.ts";
 import {
   auditSigner,
   reportFailure,
@@ -156,6 +157,26 @@ const smtp =
   process.env.SMTP_URL && process.env.MAIL_FROM
     ? nodemailer.createTransport(process.env.SMTP_URL)
     : null;
+const reportAddress = z
+  .email()
+  .safeParse(process.env.STORYBOARD_REPORTS_EMAIL).data;
+const reports = createSceneReports(
+  db,
+  process.env,
+  smtp && reportAddress
+    ? async ({ reportId, operationId, sceneId, reason }) => {
+        const result = await smtp.sendMail({
+          from: process.env.MAIL_FROM,
+          to: reportAddress,
+          subject: "Кадр · обращение " + reportId,
+          text: JSON.stringify({ operationId, sceneId, reason }),
+        });
+        return result.accepted.some(
+          (address) => String(address) === reportAddress,
+        );
+      }
+    : undefined,
+);
 const identity = createAuth(
   db,
   origin,
@@ -244,6 +265,11 @@ async function serve(
       throw new Failure(400, "INVALID_URL");
     }
     const path = url.pathname;
+    const reportRoute = path.match(
+      /^\/projects\/([\w-]+)\/storyboard\/reports$/,
+    );
+    if (reportRoute && !reports.enabled)
+      return send(404, { error: "NOT_FOUND" });
     const apple =
       req.method === "POST" &&
       path === "/api/auth/callback/apple" &&
@@ -256,7 +282,7 @@ async function serve(
       throw new Failure(403, "FORBIDDEN");
     res.setHeader("Referrer-Policy", "no-referrer");
     if (path === "/mode" && req.method === "GET")
-      return send(200, { live });
+      return send(200, { live, reportsEnabled: reports.enabled });
     const asset = assets.get(path);
     if (asset && (req.method === "GET" || req.method === "HEAD")) {
       res.setHeader("Content-Type", asset[0]);
@@ -321,6 +347,11 @@ async function serve(
     }
     const { user } = await identity.session(headers);
     const owner = user.id;
+    if (reportRoute) {
+      if (req.method !== "POST") throw new Failure(405, "METHOD");
+      const receipt = await reports.submit(owner, reportRoute[1], body);
+      return send(receipt.status === "accepted" ? 200 : 202, receipt);
+    }
     if (path === "/projects") {
       if (req.method === "GET")
         return send(
