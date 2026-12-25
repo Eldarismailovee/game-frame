@@ -1,0 +1,146 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Load protected policy and verify scanner
+        run: |
+          trusted=$(mktemp -d "$RUNNER_TEMP/policy.XXXXXXXX")
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$BASE_SHA^{commit}"
+          for file in scripts/check-archives.py scripts/check-lock.mjs scripts/policy.sh .gitleaks.toml; do
+            git cat-file blob "$BASE_SHA:$file" > "$trusted/${file##*/}"
+          done
+          touch "$trusted/.gitleaksignore"
+          if git cat-file -e "$BASE_SHA:.gitleaksignore" 2>/dev/null; then
+            git cat-file blob "$BASE_SHA:.gitleaksignore" > "$trusted/.gitleaksignore"
+          fi
+          cd "$trusted"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o scanner.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scanner.tar.gz' | sha256sum -c -
+          tar -xzf scanner.tar.gz gitleaks
+          echo '88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509  gitleaks' | sha256sum -c -
+          echo "$trusted" >> "$GITHUB_PATH"
+          echo "TRUSTED=$trusted" >> "$GITHUB_ENV"
+      - run: bash "$TRUSTED/policy.sh"
+      - name: Test trusted scanner fixture
+        run: |
+          mkdir "$TRUSTED/scripts"
+          git cat-file blob "$BASE_SHA:scripts/test_gitleaks.py" > "$TRUSTED/scripts/test_gitleaks.py"
+          python3 -I -B -m unittest discover -s "$TRUSTED/scripts"
+
+  quality:
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: npm ci && git diff --exit-code --quiet -- package.json package-lock.json .npmrc
+      - run: |
+          npm run lint
+          npm run typecheck
+          npm run format:check
+          npm run build
+          python3 -B release/check.py
+          python3 -B -m unittest discover -s release
+          python3 -B release/test_check.py | node release/parity.mts
+          python3 -B -m unittest discover -s scripts -p test_archives.py
+          python3 -B -m unittest discover -s scripts -p test_required.py
+          node --test scripts/check-lock.test.mjs
+
+  integration:
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: npm ci && git diff --exit-code --quiet -- package.json package-lock.json .npmrc
+      - run: bash scripts/cluster.sh integration
+
+  browser:
+    needs: [quality, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        reportsEnabled: [false, true]
+    env:
+      STORYBOARD_REPORTS_ENABLED: ${{ matrix.reportsEnabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: npm ci && git diff --exit-code --quiet -- package.json package-lock.json .npmrc
+      - run: |
+          node node_modules/playwright-core/cli.js install --with-deps chromium
+          CHROMIUM="$(node -p "require('playwright-core').chromium.executablePath()")"
+          export CHROMIUM
+          bash scripts/cluster.sh browser
+
+  required:
+    needs: [policy, quality, integration, browser]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Require all jobs
+        env:
+          POLICY: ${{ needs.policy.result }}
+          QUALITY: ${{ needs.quality.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          BROWSER: ${{ needs.browser.result }}
+        run: |
+          for result in "$POLICY" "$QUALITY" "$INTEGRATION" "$BROWSER"; do
+            test "$result" = success || exit 1
+          done
