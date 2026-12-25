@@ -9,7 +9,8 @@
     "test": "npm run migrate && sh preview.sh node --test tests/*.test.ts",
     "test:browser": "node tests/browser.ts",
     "format:check": "prettier --check src/*.ts src/*.tsx src/*.css tests/*.ts",
-    "migrate": "sh preview.sh node src/migrate.ts"
+    "migrate": "sh preview.sh node src/migrate.ts",
+    "lint": "eslint src release tests --max-warnings 0"
   },
   "dependencies": {
     "@better-auth/passkey": "^1.7.32",
@@ -26,14 +27,17 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint-community/eslint-utils": "^4.10.1",
     "@types/node": "^24.19.5",
     "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
     "playwright-core": "^1.66.1",
     "prettier": "^3.10.3",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.77.0"
   }
 }

@@ -404,7 +404,11 @@ const auth = createAuth(
   undefined,
   { env: {} },
 );
-function scenario(name: string, run: (fixture: Scenario) => Promise<void>) {
+function scenario(
+  name: string,
+  run: (fixture: Scenario) => Promise<void>,
+  title = "QA " + name.slice(0, 40),
+) {
   test(name, { timeout: 35000 }, async () => {
     const email = crypto.randomUUID() + "@example.com";
     const password = crypto.randomUUID();
@@ -453,7 +457,7 @@ function scenario(name: string, run: (fixture: Scenario) => Promise<void>) {
       ).rows[0].id;
       const created = await page.request.post(base + "/projects", {
         headers: { origin: base },
-        data: { title: "QA " + name.slice(0, 40) },
+        data: { title },
       });
       assert.equal(created.status(), 201);
       const project = (await created.json()).id;
@@ -562,6 +566,57 @@ function scenario(name: string, run: (fixture: Scenario) => Promise<void>) {
     }
   });
 }
+
+const literal = '<em data-qa="literal">Кадр</em>';
+scenario(
+  "S1: render project, script and AI and manual fields as literal text",
+  async ({ page, open, useSDK }) => {
+    const sdk = await useSDK(() =>
+      output(
+        JSON.stringify({
+          scenes: [{ ...fields, description: literal, imagePrompt: literal }],
+        }),
+      ),
+    );
+    await open();
+    await scriptInput(page).fill(literal);
+    assert.equal(await scriptInput(page).inputValue(), literal);
+    await generateButton(page).click();
+    const list = cards(page);
+    await list.first().getByText("Создано ИИ").waitFor();
+    await addButton(page).click();
+    const manualFields = list.nth(1).getByRole("textbox");
+    await manualFields.first().fill(literal);
+    await manualFields.last().fill(literal);
+
+    async function assertLiteral() {
+      await list.nth(1).getByText("Вручную").waitFor();
+      assert.equal(
+        await page
+          .getByLabel("Проект", { exact: true })
+          .locator("option:checked")
+          .textContent(),
+        literal,
+      );
+      assert.equal(await page.locator("p.script").textContent(), literal);
+      assert.equal(await list.count(), 2);
+      for (const card of await list.all()) {
+        const inputs = card.getByRole("textbox");
+        assert.equal(await inputs.count(), 2);
+        assert.equal(await inputs.first().inputValue(), literal);
+        assert.equal(await inputs.last().inputValue(), literal);
+      }
+      assert.equal(await page.locator('em[data-qa="literal"]').count(), 0);
+    }
+
+    await assertLiteral();
+    await save(page);
+    await page.reload();
+    await assertLiteral();
+    assert.equal(sdk.count(), 1);
+  },
+  literal,
+);
 
 scenario(
   "E1 manual create, focus, delete, save and reopen",
