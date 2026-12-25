@@ -1,0 +1,19 @@
+[
+  {
+    "model": "gpt-test",
+    "version": "example-v1",
+    "valid_from": "2026-01-01T00:00:00Z",
+    "valid_to": "2026-12-01T00:00:00Z",
+    "input_rate": 2,
+    "cached_rate": 1,
+    "output_rate": 4
+  },
+  {
+    "model": "gpt-test",
+    "version": "example-v2",
+    "valid_from": "2026-12-01T00:00:00Z",
+    "input_rate": 3,
+    "cached_rate": 1,
+    "output_rate": 5
+  }
+]
