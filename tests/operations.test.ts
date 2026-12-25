@@ -74,7 +74,7 @@ async function fixture(t: TestContext) {
 
 for (const regenerate of [false, true])
   test(
-    "E8: concurrent HTTP POST, normalized replay and recovery " +
+    "G01 / E8: concurrent HTTP POST, normalized replay and recovery " +
       (regenerate ? "regenerate" : "generate"),
     { timeout: 15000 },
     async (t) => {
@@ -90,7 +90,8 @@ for (const regenerate of [false, true])
         : { script };
       const first = worker.post(path, body);
       await worker.accepted;
-      const active = await (await worker.get()).json();
+      const reading = await worker.get();
+      const active = await reading.json();
       assert.equal(active.status, "IN_PROGRESS");
       const second = await replica.post(path, { ...body, script: " QA " });
       assert.equal(second.status, 409);
@@ -122,18 +123,44 @@ for (const regenerate of [false, true])
         active.operationId,
       );
       assert.deepEqual(await replay.json(), result);
+      const ids = [response, reading, second, replay].map((r) =>
+        r.headers.get("x-request-id"),
+      );
+      assert.ok(ids.every((id) => id && /^[a-f0-9-]{36}$/.test(id)));
+      assert.equal(new Set(ids).size, 4);
+      for (const r of [reading, second, replay])
+        assert.equal(
+          r.headers.get("storyboard-operation-id"),
+          active.operationId,
+        );
+      const metrics = await db.query(
+        "SELECT request_id,action,base_revision,sdk_ms,input_tokens FROM storyboard_operation_metrics WHERE operation_id=$1",
+        [active.operationId],
+      );
+      assert.equal(metrics.rowCount, 1);
+      const m = metrics.rows[0];
+      assert.equal(m.request_id, ids[0]);
+      assert.equal(m.action, regenerate ? "regenerate" : "generate");
+      assert.equal(m.base_revision, 0);
+      assert.ok(typeof m.sdk_ms === "number");
+      assert.equal(m.input_tokens, null);
       await db.query(
         "UPDATE storyboard_requests SET created_at=now()-interval '61 minutes' WHERE project_id=$1",
         [project],
       );
-      assert.equal((await worker.get()).status, 410);
+      const expired = await worker.get();
+      assert.equal(expired.status, 410);
+      assert.equal(
+        expired.headers.get("storyboard-operation-id"),
+        active.operationId,
+      );
       assert.equal((await worker.post(path, body)).status, 410);
       assert.equal(count(), 1);
     },
   );
 
 test(
-  "E12: process killed after SDK dispatch, GET expires the claim on PostgreSQL time",
+  "G04 / E12: process killed after SDK dispatch, GET expires the claim on PostgreSQL time",
   { timeout: 15000 },
   async (t) => {
     const { start, age, count, db, project } = await fixture(t);
@@ -156,13 +183,15 @@ test(
       [project],
     );
     assert.deepEqual(rows, [{ status: "UNKNOWN_EXPIRED" }]);
+    await assertNoFinalMetrics(db, project);
     assert.equal(count(), 1);
   },
 );
 
 for (const readFirst of [true, false])
   test(
-    "E12: delayed success cannot overwrite expiry, prior GET=" + readFirst,
+    "G04 / E12: delayed success cannot overwrite expiry, prior GET=" +
+      readFirst,
     { timeout: 15000 },
     async (t) => {
       const { start, age, count, db, project } = await fixture(t);
@@ -178,6 +207,7 @@ for (const readFirst of [true, false])
       worker.release({ scenes: [card] });
       const late = await request;
       assert.equal(late.status, 409);
+      await assertNoFinalMetrics(db, project);
       assert.deepEqual(await late.json(), { error: "OUTCOME_UNKNOWN" });
       assert.equal(
         (await (await worker.get()).json()).status,
@@ -195,6 +225,16 @@ for (const readFirst of [true, false])
       assert.equal(count(), 1);
     },
   );
+
+async function assertNoFinalMetrics(db: Pool, project: string) {
+  const result = await db.query(
+    `SELECT sdk_ms,output_tokens,output_hmac FROM storyboard_operation_metrics JOIN storyboard_closed_keys USING(operation_id) WHERE project_id=$1`,
+    [project],
+  );
+  assert.deepEqual(result.rows, [
+    { sdk_ms: null, output_tokens: null, output_hmac: null },
+  ]);
+}
 
 const failures = [
   [
@@ -233,7 +273,10 @@ const failures = [
     () =>
       Response.json(
         { error: { message: "private" } },
-        { status: 429, headers: { "Retry-After": "60" } },
+        {
+          status: 429,
+          headers: { "Retry-After": "60", "x-request-id": "req_throttle" },
+        },
       ),
   ],
   ["OUTCOME_UNKNOWN", () => new Response("private", { status: 502 })],
@@ -247,7 +290,7 @@ const failures = [
 ] as const;
 
 for (const [i, [code, reply]] of failures.entries())
-  test("SDK outcome " + i + " " + code, { timeout: 10000 }, async (t) => {
+  test("G03 SDK outcome " + i + " " + code, { timeout: 10000 }, async (t) => {
     const { db, project, base, owner, key } = await fixture(t);
     const sdk = sdkTransport(reply, i === failures.length - 1 ? 100 : 4000);
     const handle = service(db, sdk.generate, "ai");
@@ -281,6 +324,28 @@ for (const [i, [code, reply]] of failures.entries())
       code === "OUTCOME_UNKNOWN" ? "UNKNOWN_EXPIRED" : "FAILED",
     );
     assert.equal(state.error, code);
+    const {
+      rows: [metric],
+    } = await db.query(
+      "SELECT * FROM storyboard_operation_metrics WHERE operation_id=$1",
+      [state.operationId],
+    );
+    assert.ok(typeof metric.sdk_ms === "number" && metric.sdk_ms >= 0);
+    assert.equal(metric.request_id, first.headers.get("x-request-id"));
+    assert.equal(metric.input_tokens, null);
+    assert.equal(metric.output_tokens, null);
+    assert.equal(
+      metric.failure_category,
+      code === "OUTCOME_UNKNOWN"
+        ? i === failures.length - 1
+          ? "timeout"
+          : "provider_error"
+        : code.toLowerCase(),
+    );
+    if (code === "RATE_LIMIT") {
+      assert.equal(metric.provider_status, 429);
+      assert.equal(metric.provider_request_id, "req_throttle");
+    }
     const rows = await db.query(
       "SELECT result FROM storyboard_requests WHERE project_id=$1",
       [project],

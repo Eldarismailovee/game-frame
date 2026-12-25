@@ -1,3 +1,4 @@
+import { requestTrace } from "./telemetry.ts";
 import { Failure } from "./model.ts";
 import type { service } from "./service.ts";
 import { z } from "zod";
@@ -12,8 +13,9 @@ export async function storyboardHttp(
   key: string | undefined,
   signal: AbortSignal,
   deadline = Infinity,
+  trace = requestTrace(),
 ) {
-  const headers = new Headers();
+  const headers = new Headers({ "X-Request-Id": trace.requestId });
   try {
     const route = url.pathname.match(
       /^\/projects\/([\w-]+)\/storyboard(?:\/(operations|generate|scenes\/([\w-]+)\/regenerate))?$/,
@@ -43,6 +45,7 @@ export async function storyboardHttp(
         if (source) headers.set("Storyboard-Source", source);
       },
       deadline,
+      trace,
     );
     // Older clients validate a strict Board and cannot round-trip server metadata.
     const legacy =
@@ -57,6 +60,11 @@ export async function storyboardHttp(
     return Response.json(result, { headers });
   } catch (error) {
     if (error instanceof Failure) {
+      // Ownership may change after the SDK request has already been reserved.
+      if (error.status === 404) {
+        headers.delete("Storyboard-Operation-Id");
+        headers.delete("Storyboard-Source");
+      }
       if (error.retryAfter) headers.set("Retry-After", error.retryAfter);
       return Response.json(
         { error: error.message },

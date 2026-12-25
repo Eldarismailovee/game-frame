@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PoolClient, Pool } from "pg";
-import { Failure, type Board, type Card } from "./model.ts";
+import { type CallMetrics, modelName } from "./telemetry.ts";
+import { bundleInfo, Failure, type Board, type Card } from "./model.ts";
 import { digest, tag, recordEvidence } from "./provenance.ts";
 
 export type Operation = {
@@ -28,6 +29,14 @@ export async function reserve(
   key: string,
   fingerprint: string,
   externalDeadline: number,
+  meta: {
+    requestId: string;
+    action: "generate" | "regenerate";
+    source: "ai" | "demo";
+    revision: number;
+    model?: string;
+    hmacVersion: string;
+  },
 ): Promise<Claim | null> {
   const operationId = randomUUID();
   // Include DB round trips and COMMIT in the budget, even after a lock wait.
@@ -38,6 +47,24 @@ export async function reserve(
     [operationId, project, owner, digest(key), fingerprint],
   );
   if (!inserted.rowCount) return null;
+  const live = meta.source === "ai";
+  await db.query(
+    `INSERT INTO storyboard_operation_metrics
+    (operation_id,request_id,action,source,base_revision,requested_model,prompt_version,schema_version,bundle_sha256,hmac_version)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [
+      operationId,
+      meta.requestId,
+      meta.action,
+      meta.source,
+      meta.revision,
+      live ? modelName.safeParse(meta.model).data : null,
+      live ? bundleInfo.promptVersion : null,
+      live ? bundleInfo.schemaVersion : null,
+      live ? bundleInfo.sha256 : null,
+      live ? meta.hmacVersion : null,
+    ],
+  );
   await db.query(
     "INSERT INTO storyboard_requests(project_id,request_key,fingerprint,created_at) VALUES ($1,$2,$3,statement_timestamp())",
     [project, key, fingerprint],
@@ -95,7 +122,7 @@ export async function lookup(
     status: state.status,
   };
   if (state.status === "SUCCEEDED") {
-    if (!state.result) throw new Failure(410, "RESULT_EXPIRED");
+    if (!state.result) return operation;
     operation.result = state.result;
     operation.source = state.source ?? undefined;
   } else if (state.status !== "IN_PROGRESS") {
@@ -114,7 +141,8 @@ export async function finish(
   db: PoolClient,
   claim: Claim,
   outcome: Outcome,
-): Promise<Operation> {
+  metrics: CallMetrics,
+): Promise<{ operation: Operation; finalized: boolean }> {
   const { operationId, project, owner, key, fingerprint } = claim;
   const result = outcome.status === "SUCCEEDED" ? outcome.result : undefined;
   const cards = result ? ("scenes" in result ? result.scenes : [result]) : [];
@@ -137,7 +165,31 @@ export async function finish(
       cards.map((s) => tag(operationId, s.id)),
     ],
   );
-  if (!saved.rowCount) return lookup(db, project, owner, key, fingerprint);
+  if (!saved.rowCount)
+    return {
+      operation: await lookup(db, project, owner, key, fingerprint),
+      finalized: false,
+    };
+  await db.query(
+    `UPDATE storyboard_operation_metrics SET
+    actual_model=$2,provider_request_id=$3,provider_response_id=$4,provider_status=$5,
+    sdk_ms=$6,input_tokens=$7,output_tokens=$8,cached_tokens=$9,failure_category=$10,
+    input_hmac=$11,output_hmac=$12 WHERE operation_id=$1`,
+    [
+      operationId,
+      metrics.actualModel,
+      metrics.providerRequestId,
+      metrics.providerResponseId,
+      metrics.providerStatus,
+      metrics.sdkMs,
+      metrics.inputTokens,
+      metrics.outputTokens,
+      metrics.cachedTokens,
+      metrics.failure,
+      metrics.inputHmac,
+      metrics.outputHmac,
+    ],
+  );
   const cached = await db.query(
     `UPDATE storyboard_requests SET result=$3,created_at=statement_timestamp() WHERE project_id=$1 AND request_key=$2
        AND fingerprint=$4 AND result IS NULL`,
@@ -147,16 +199,21 @@ export async function finish(
   if (outcome.status === "SUCCEEDED")
     await recordEvidence(db, operationId, outcome.source, cards);
   return {
-    operationId,
-    status: outcome.status,
-    result,
-    error: failure?.message,
-    httpStatus: failure?.status,
-    retryAfter: failure?.retryAfter,
+    finalized: true,
+    operation: {
+      operationId,
+      status: outcome.status,
+      result,
+      error: failure?.message,
+      httpStatus: failure?.status,
+      retryAfter: failure?.retryAfter,
+    },
   };
 }
 
 export function replay(operation: Operation) {
+  if (operation.status === "SUCCEEDED" && !operation.result)
+    throw new Failure(410, "RESULT_EXPIRED");
   if (operation.status === "IN_PROGRESS") throw new Failure(409, "IN_PROGRESS");
   if (operation.status !== "SUCCEEDED")
     throw new Failure(
