@@ -1,3 +1,7 @@
+import { isolation } from "./isolation.ts";
+import { fork } from "node:child_process";
+import { storyboardReport } from "../src/report.ts";
+import { httpRecorder, requestTrace } from "../src/telemetry.ts";
 import { test, after } from "node:test";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -39,7 +43,7 @@ test("Existing account, passkey, project, session and storyboard integration", a
     page.setDefaultTimeout(5000);
 
     await checkAccess(await context.newPage(), base);
-    page.on("pageerror", (err) => console.error(err.message));
+    page.on("pageerror", () => console.error("BROWSER_PAGE_ERROR"));
     assert.equal(
       (await (await page.request.get(base + "/mode")).json()).live,
       false,
@@ -494,7 +498,10 @@ function scenario(
         const handle = service(db, sdk.generate, "ai");
         // Execute the real handler and SDK against the same PostgreSQL, then lose
         // the response only after the server has committed the result.
+        const recorder = httpRecorder(db);
         const server = createServer(async (req, res) => {
+          const trace = requestTrace();
+          recorder.watch(res, "POST", trace);
           try {
             const chunks = [];
             for await (const part of req) chunks.push(part);
@@ -506,6 +513,8 @@ function scenario(
               JSON.parse(Buffer.concat(chunks).toString()),
               req.headers["idempotency-key"] as string,
               new AbortController().signal,
+              Infinity,
+              trace,
             );
             onCommit?.();
             res.writeHead(result.status, Object.fromEntries(result.headers));
@@ -1108,3 +1117,371 @@ scenario(
     );
   },
 );
+
+scenario(
+  "G07: a 20-scene storyboard, reload and replacement cost two SDK calls",
+  async ({ open, page, project, useSDK, posts }) => {
+    const from = new Date(
+      (await db.query("SELECT clock_timestamp() AS ts")).rows[0].ts,
+    ).toISOString();
+    const tariffs = [
+      {
+        model: "gpt-test",
+        version: "fixture-v1",
+        valid_from: "2000-01-01T00:00:00Z",
+        input_rate: 2,
+        cached_rate: 1,
+        output_rate: 4,
+      },
+    ];
+    let calls = 0;
+    const sdk = await useSDK(() => {
+      const first = ++calls === 1;
+      const value = first
+        ? {
+            scenes: Array.from({ length: 20 }, (_, i) => ({
+              ...fields,
+              description: "Кадр " + (i + 1),
+            })),
+          }
+        : { ...fields, description: "Новая сцена" };
+      return Response.json({
+        object: "response",
+        status: "completed",
+        model: "gpt-test",
+        usage: first
+          ? {
+              input_tokens: 1200,
+              input_tokens_details: { cached_tokens: 1024 },
+              output_tokens: 80,
+            }
+          : null,
+        output: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: JSON.stringify(value) }],
+          },
+        ],
+      });
+    });
+    await open();
+    await scriptInput(page).fill("Двадцать кадров");
+    await generateButton(page).click();
+    await cards(page).nth(19).waitFor();
+    const first = await save(page);
+    assert.equal(first.scenes.length, 20);
+    await page.reload();
+    await cards(page).nth(19).waitFor();
+    const replaced = page.waitForResponse(
+      (r) => r.url().endsWith("/regenerate") && r.request().method() === "POST",
+    );
+    await replace(page);
+    assert.equal((await replaced).status(), 200);
+    await page.waitForFunction(
+      () =>
+        document.querySelector("article textarea") instanceof
+          HTMLTextAreaElement &&
+        document.querySelector<HTMLTextAreaElement>("article textarea")
+          ?.value === "Новая сцена",
+    );
+    const second = await save(page);
+    assert.equal(second.scenes[0].id, first.scenes[0].id);
+    assert.equal(second.scenes[0].description, "Новая сцена");
+    assert.equal(second.scenes.length, 20);
+    assert.equal(posts.length, 2);
+    assert.equal(sdk.count(), 2);
+    const audit = await db.query(
+      "SELECT count(*)::int AS n FROM storyboard_put_audit WHERE project_id=$1",
+      [project],
+    );
+    assert.equal(audit.rows[0].n, 40);
+    const to = (
+      await db.query("SELECT clock_timestamp() + interval '1 ms' AS ts")
+    ).rows[0].ts.toISOString();
+    const report = await storyboardReport(db, { from, to, project, tariffs });
+    assert.equal(report.total.sdk_calls, 2);
+    assert.equal(report.total.operations, 2);
+    assert.equal(report.total.usage_coverage, 0.5);
+    assert.equal(report.total.input_tokens, 1200);
+    assert.equal(report.total.output_tokens, 80);
+    assert.equal(report.total.cached_tokens, 1024);
+    assert.equal(report.total.estimated_cost, 0.001696);
+    assert.equal(report.total.cost_complete, false);
+    assert.equal(report.total.reliability, 1);
+    assert.equal(report.groups.length, 2);
+    const [generation, replacement] = report.groups;
+    assert.equal(generation.action, "generate");
+    assert.equal(generation.sdk_calls, 1);
+    assert.equal(replacement.action, "regenerate");
+    assert.equal(replacement.sdk_calls, 1);
+    assert.equal(replacement.input_tokens, null);
+    assert.equal(replacement.estimated_cost, null);
+    const empty = await storyboardReport(db, {
+      from: "1999-01-01T00:00:00Z",
+      to: "2000-01-01T00:00:00Z",
+      project,
+      tariffs,
+    });
+    assert.equal(empty.total.sdk_calls, 0);
+    assert.equal(empty.total.reliability, "нет данных");
+    assert.equal(empty.total.usage_coverage, "нет данных");
+    assert.deepEqual(empty.groups, []);
+  },
+);
+
+const reportButton = "Пожаловаться на результат генерации";
+scenario(
+  "G08: gated reports, unsaved AI replacement, lost receipt and feature rollback",
+  async ({ page, project, open, useSDK, url, owner }) => {
+    const servers = new Set<ReturnType<typeof fork>>();
+    let deliveries = 0;
+    async function preview(mode: "on" | "off" | "missing") {
+      const child = fork(
+        new URL("./report-preview.ts", import.meta.url),
+        [mode],
+        { silent: true },
+      );
+      servers.add(child);
+      child.on("message", (msg: { delivery?: boolean }) => {
+        if (msg.delivery) deliveries++;
+      });
+      const [{ origin }] = await Promise.race([
+        once(child, "message"),
+        once(child, "exit").then(() => {
+          throw new Error("Report preview startup failed");
+        }),
+      ]);
+      assert.ok(origin);
+      const modeInfo = await (await page.request.get(origin + "/mode")).json();
+      assert.deepEqual(modeInfo, {
+        live: false,
+        reportsEnabled: mode === "on",
+      });
+      return origin as string;
+    }
+    const count = async () =>
+      (
+        await db.query("SELECT 1 FROM storyboard_reports WHERE project_id=$1", [
+          project,
+        ])
+      ).rowCount;
+    const endpoint = (origin: string) =>
+      origin + "/projects/" + project + "/storyboard/reports";
+    const post = (origin: string, data: unknown) =>
+      page.request.post(endpoint(origin), {
+        headers: { origin },
+        data: data as object,
+      });
+    const load = async (origin: string) => {
+      await page.goto(origin + "/#" + project);
+      await cards(page)
+        .first()
+        .getByText("Создано ИИ", { exact: true })
+        .waitFor();
+    };
+    try {
+      // The user's actual preview must also gate the route before reading a session.
+      const mode = await (await page.request.get(base + "/mode")).json();
+      const real = await page.request.post(url + "/reports", {
+        headers: { origin: base },
+        data: {},
+      });
+      assert.equal(real.status(), mode.reportsEnabled ? 422 : 404);
+      await open();
+      let generation = 0;
+      await useSDK(() =>
+        output(
+          JSON.stringify(
+            ++generation === 1
+              ? { scenes: [fields] }
+              : { ...fields, description: "Замена" },
+          ),
+        ),
+      );
+      await scriptInput(page).fill("Пример");
+      await generateButton(page).click();
+      await cards(page).first().waitFor();
+      const board = await save(page);
+      const sceneId = board.scenes[0].id;
+      const initial = board.provenance[sceneId].operationId;
+      const reason = "irrelevant";
+      const original = { sceneId, operationId: initial, reason };
+      for (const flag of ["off", "missing"] as const) {
+        const origin = await preview(flag);
+        await load(origin);
+        assert.equal(await button(page, reportButton).count(), 0);
+        assert.equal((await post(origin, original)).status(), 404);
+        assert.equal(await count(), 0);
+        assert.equal(deliveries, 0);
+      }
+      const origin = await preview("on");
+      await load(origin);
+      const anonymous = await browser.newContext({ ignoreHTTPSErrors: true });
+      try {
+        assert.equal(
+          (
+            await anonymous.request.post(endpoint(origin), {
+              headers: { origin },
+              data: original,
+            })
+          ).status(),
+          401,
+        );
+      } finally {
+        await anonymous.close();
+      }
+      // Exercise the real authenticated POST for invalid pairs as well as
+      // checking the registry directly in scene-reports.test.ts.
+      const foreign = crypto.randomUUID();
+      const foreignOwner = await addProject(db, foreign);
+      try {
+        const response = await page.request.post(
+          origin + "/projects/" + foreign + "/storyboard/reports",
+          { headers: { origin }, data: original },
+        );
+        assert.equal(response.status(), 404);
+      } finally {
+        await db.query('DELETE FROM "user" WHERE id=$1', [foreignOwner]);
+      }
+      const created = await page.request.post(origin + "/projects", {
+        headers: { origin },
+        data: { title: "G08 negative cases" },
+      });
+      const other = (await created.json()).id;
+      const otherBase = origin + "/projects/" + other + "/storyboard";
+      const demo = await page.request.post(otherBase + "/generate", {
+        headers: { origin, "Idempotency-Key": crypto.randomUUID() },
+        data: { script: "Demo" },
+      });
+      const demoBoard = await demo.json();
+      const manualScene = exampleScene();
+      const demoRef = {
+        sceneId: demoBoard.scenes[0].id,
+        operationId: demo.headers()["storyboard-operation-id"],
+      };
+      const saved = await page.request.put(otherBase, {
+        headers: { origin },
+        data: {
+          ...demoBoard,
+          scenes: [...demoBoard.scenes, manualScene],
+          operations: [demoRef],
+        },
+      });
+      assert.equal(saved.status(), 200);
+      for (const scene of [demoRef, { ...demoRef, sceneId: manualScene.id }]) {
+        const denied = await page.request.post(otherBase + "/reports", {
+          headers: { origin },
+          data: { ...scene, reason },
+        });
+        assert.equal(denied.status(), 422);
+      }
+      await page.goto("about:blank");
+      await page.goto(origin + "/#" + other);
+      await cards(page).nth(1).waitFor();
+      assert.equal(await button(page, reportButton).count(), 0);
+      await page.goto("about:blank");
+      await load(origin);
+      assert.equal(
+        (await post(origin, { ...original, comment: "extra" })).status(),
+        422,
+      );
+      assert.equal(deliveries, 0);
+      const saveButton = button(page, "Сохранить");
+      assert.ok(await saveButton.isDisabled());
+      const regenerated = page.waitForResponse((r) =>
+        r.url().endsWith("/regenerate"),
+      );
+      await replace(page);
+      const operationId = (await regenerated).headers()[
+        "storyboard-operation-id"
+      ];
+      assert.ok(operationId && operationId !== initial);
+      await page.waitForFunction(
+        () =>
+          document.querySelector<HTMLTextAreaElement>("article textarea")
+            ?.value === "Замена",
+      );
+      await fillCard(page, 0, "Сохранить локальную правку");
+      const sent: unknown[] = [];
+      const tickets: string[] = [];
+      await page.route(endpoint(origin), async (route) => {
+        sent.push(route.request().postDataJSON());
+        const res = await route.fetch({ maxRetries: 0 });
+        const receipt = await res.json();
+        tickets.push(receipt.reportId);
+        if (tickets.length === 1) await route.abort("failed");
+        else await route.fulfill({ response: res });
+      });
+      await button(page, reportButton).click();
+      const dialog = page.getByRole("dialog", { name: "Жалоба на генерацию" });
+      await dialog.getByRole("combobox").selectOption(reason);
+      await button(page, "Отправить жалобу").click();
+      await dialog.getByRole("alert").waitFor();
+      assert.ok(await saveButton.isEnabled());
+      await button(page, "Повторить запрос").click();
+      await dialog.getByText(/Принято/).waitFor();
+      const expected = { operationId, sceneId, reason };
+      assert.deepEqual(sent, [expected, expected]);
+      assert.ok(tickets[0]);
+      assert.deepEqual(tickets, [tickets[0], tickets[0]]);
+      assert.ok(
+        (await dialog.getByRole("status").innerText()).includes(tickets[0]),
+      );
+      await dialog.getByRole("button", { name: "Закрыть" }).click();
+      assert.equal(deliveries, 1);
+      assert.equal(await count(), 1);
+      assert.ok(await saveButton.isEnabled());
+      assert.equal(
+        (await save(page)).scenes[0].description,
+        "Сохранить локальную правку",
+      );
+      assert.ok(await saveButton.isDisabled());
+      // Invalidate a new, unsaved replacement proof without aging the saved origin.
+      const run = service(db, async () => fields, "ai");
+      let expired = "";
+      await run(
+        owner,
+        project,
+        "regenerate",
+        { revision: 2, script: board.script, scenes: board.scenes },
+        crypto.randomUUID(),
+        sceneId,
+        undefined,
+        (id) => (expired = id),
+      );
+      await db.query(
+        "UPDATE storyboard_scene_evidence SET expires_at=now()-interval '1 second' WHERE operation_id=$1",
+        [expired],
+      );
+      assert.equal(
+        (await post(origin, { ...expected, operationId: expired })).status(),
+        422,
+      );
+      assert.equal(await count(), 1);
+      assert.equal(deliveries, 1);
+      const off = await preview("off");
+      await load(off);
+      assert.equal(await button(page, reportButton).count(), 0);
+      assert.equal((await post(off, expected)).status(), 404);
+      assert.equal(deliveries, 1);
+      assert.equal(await count(), 1);
+    } finally {
+      await Promise.all(
+        [...servers].map(async (child) => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          const exit = once(child, "exit");
+          child.disconnect();
+          await exit;
+        }),
+      );
+    }
+  },
+);
+
+for (const enabled of [false, true]) {
+  test(
+    `S5: two-owner isolation, reportsEnabled=${enabled}`,
+    { timeout: 60000 },
+    () => isolation(browser, db, enabled),
+  );
+}
