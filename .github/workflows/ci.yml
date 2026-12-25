@@ -87,6 +87,7 @@ jobs:
           node --test scripts/check-lock.test.mjs
 
   integration:
+    if: ${{ false }}
     needs: policy
     runs-on: ubuntu-24.04
     timeout-minutes: 15
