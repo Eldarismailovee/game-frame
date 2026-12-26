@@ -76,6 +76,21 @@ test("Existing account, passkey, project, session and storyboard integration", a
       200,
     );
     assert.equal((await postOptions("application/jsonp")).status(), 415);
+    const referer = base + "/form";
+    for (const [headers, status] of [
+      [{ referer }, 200],
+      [{ origin: base, referer: "https://other.invalid/" }, 200],
+      [{ origin: "https://other.invalid", referer }, 403],
+      [{ origin: "null", referer }, 403],
+      [{ origin: "", referer }, 403],
+      [{ referer: "https://other.invalid/" }, 403],
+      [{}, 403],
+    ] as const) {
+      const res = await page.request.post(base + "/auth/key/options", {
+        headers,
+      });
+      assert.equal(res.status(), status, JSON.stringify(headers));
+    }
     assert.equal(
       (
         await page.request.post(base + "/auth/key/options", {
@@ -439,7 +454,7 @@ function scenario(
         if (path === "/login") {
           const cookie = response.headers
             .getSetCookie()
-            .find((c) => c.includes("session_token="))!
+            .find((c) => c.startsWith("session="))!
             .split(";")[0];
           const pos = cookie.indexOf("=");
           await context.addCookies([
@@ -448,7 +463,7 @@ function scenario(
               value: cookie.slice(pos + 1),
               url: base,
               httpOnly: true,
-              secure: true,
+              secure: false,
               sameSite: "Lax",
             },
           ]);

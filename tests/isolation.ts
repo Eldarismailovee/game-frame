@@ -139,6 +139,23 @@ export async function isolation(browser: Browser, db: Pool, enabled: boolean) {
     const a = await setup(emails[0]);
     const b = await setup(emails[1]);
     const both = [a, b];
+    // Use a valid session and writable empty project so that only Origin
+    // prevents a real operation, including the SDK transport.
+    await unchanged(async () => {
+      const headers = {
+        origin: "https://other.invalid",
+        referer: origin + "/form",
+        "Idempotency-Key": randomUUID(),
+      };
+      for (const [path, data] of [
+        [a.url + "/generate", { script: a.script }],
+        ["/projects", { title: a.script }],
+        ["/auth/logout", {}],
+      ] as const) {
+        const res = await a.api.post(path, { headers, data });
+        assert.deepEqual(await ok(res, 403), { error: "FORBIDDEN" });
+      }
+    });
     const shared = randomUUID();
     const start = await counts();
     const generated = await Promise.all(
@@ -533,6 +550,32 @@ export async function isolation(browser: Browser, db: Pool, enabled: boolean) {
         shared,
       );
       assert.equal((await ok(await B.api.get(B.url))).script, B.script);
+      if (action === "logout") {
+        // Sign in as B in the same browser profile that previously held A.
+        await A.page.locator("input[type=email]").fill(B.email);
+        await A.page.locator("input[type=password]").fill(B.password);
+        await button(A.page, "Войти").click();
+        await A.page.locator("select").selectOption(B.id);
+        await A.page
+          .getByText(B.script, { exact: true })
+          .and(A.page.locator("p.script"))
+          .waitFor();
+        assert.equal(
+          await A.page.locator("select").getByText(A.script).count(),
+          0,
+        );
+        assert.equal(
+          await A.page.evaluate(() =>
+            sessionStorage.getItem("storyboard.operation"),
+          ),
+          null,
+        );
+        await denied(A.api, ["GET", A.url]);
+        await button(A.page, "Профиль").click();
+        await button(A.page, "Выйти").click();
+        await button(A.page, "Войти").waitFor();
+        await denied(A.api, ["GET", "/projects"], 401, "UNAUTHORIZED");
+      }
     }
   } finally {
     if (child.connected) {
