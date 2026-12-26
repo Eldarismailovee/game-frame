@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/main.tsx --bundle --minify --loader:.woff2=dataurl --outfile=dist/app.js",
+    "build": "esbuild src/main.tsx --bundle --minify --loader:.woff2=dataurl --outfile=dist/app.js && esbuild src/server.ts src/migrate.ts --bundle --platform=node --target=node24 --format=esm --packages=external --outdir=dist && cp src/*.sql dist/",
     "start": "npm run build && npm run migrate && sh preview.sh sh start.sh",
     "typecheck": "tsc --noEmit",
     "test": "npm run migrate && sh preview.sh node --test tests/*.test.ts",
