@@ -10,10 +10,10 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 DOCS = {"README.md", "AGENTS.md"}
-DOC_PATH = re.compile(r"(docs/[\w.-]+\.md|examples/[\w.-]+\.(txt|json)|release/[\w.-]+\.(py|json|mts))")
+DOC_PATH = re.compile(r"(deploy/RUNBOOK\.md|deploy/(backup-and-verify|cloudflare-firewall)\.sh|\.env\.prod\.example|docs/[\w.-]+\.md|examples/[\w.-]+\.(txt|json)|release/[\w.-]+\.(py|json|mts))")
 APP = DOCS | {".gitignore", ".npmrc", "package.json", "package-lock.json", "tsconfig.json",
               "preview.sh", "start.sh", "eslint.config.mjs"}
-APP_PATH = re.compile(r"((src|tests)/[\w.-]+\.(ts|tsx|css|sql|mts)|reports/[\w.-]+\.(sql|json))")
+APP_PATH = re.compile(r"(Dockerfile|\.dockerignore|docker-compose\.prod\.yml|deploy/Caddyfile|src/config/env\.ts|(src|tests)/[\w.-]+\.(ts|tsx|css|sql|mts)|reports/[\w.-]+\.(sql|json))")
 MANIFESTS = {
     "storyboard-docs.zip": (DOCS, [DOC_PATH]),
     "storyboard-mvp.zip": (APP, [DOC_PATH, APP_PATH]),
@@ -34,6 +34,15 @@ def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
 
 
+def verify_template(data):
+    # Allow only empty settings and the public defaults in the root template.
+    for line in data.decode().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if line not in {"NODE_ENV=production", "PORT=3000", "DB_POOL_MAX=15"} and not re.fullmatch(r"[A-Z_]+=", line):
+            reject("private-path")
+
+
 def tree(rev):
     files = {}
     for entry in git("ls-tree", "-rz", "--long", rev).split(b"\0"):
@@ -44,7 +53,9 @@ def tree(rev):
         name = path.decode()
         if mode not in ("100644", "100755"):
             reject("non-regular", name)
-        if re.search(r"(^|/)(\.preview|\.env(?:\..*)?|id_(rsa|ed25519|ecdsa)|[^/]+\.(key|pem|p12|pfx|dump|backup|pgdump)(?:\.(gz|bz2|xz|zip|zst))?|[^/]*(?:dump|backup)[^/]*\.sql(?:\.(gz|bz2|xz|zip|zst))?)(/|$)", name, re.I):
+        if name == ".env.prod.example":
+            verify_template(blob((oid, int(size)), 4096))
+        elif re.search(r"(^|/)(\.preview|\.env(?:\..*)?|id_(rsa|ed25519|ecdsa)|[^/]+\.(key|pem|p12|pfx|dump|backup|pgdump)(?:\.(gz|bz2|xz|zip|zst))?|[^/]*(?:dump|backup)[^/]*\.sql(?:\.(gz|bz2|xz|zip|zst))?)(/|$)", name, re.I):
             reject("private-path")
         if name.endswith(("~", "#", ".swp", ".tmp")) or "/.~lock." in "/" + name:
             reject("temporary", name)
