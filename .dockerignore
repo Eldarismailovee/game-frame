@@ -1,0 +1,22 @@
+.git
+.preview
+node_modules
+dist
+**/.env*
+**/*.env
+**/*.local
+!**/.env*.example
+!**/*.example
+**/*.key
+**/*.pem
+**/*.crt
+**/*.pfx
+**/*.p12
+**/*.zip
+**/node_modules
+**/__pycache__
+
+# Database backups and storage credentials
+**/*.dump
+**/rclone.conf
+**/postgres-password
