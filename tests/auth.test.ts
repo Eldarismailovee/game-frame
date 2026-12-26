@@ -57,11 +57,20 @@ describe("Better Auth", () => {
     const login = async (p: string = password) => {
       const res = await call("/login", { email, password: p });
       assert.equal(res.status, 200);
+      const production = options.env?.NODE_ENV === "production";
+      if (production) {
+        assert.deepEqual(
+          res.headers.getSetCookie().map((header) => header.split("=", 1)[0]),
+          ["__Host-session"],
+        );
+      }
       const cookie = res.headers
         .getSetCookie()
-        .find((c) => c.includes("session_token="));
+        .find((c) => c.startsWith(production ? "__Host-session=" : "session="));
       assert.ok(cookie);
-      for (const flag of ["HttpOnly", "Secure", "SameSite=Lax"])
+      assert.equal(/; Secure/i.test(cookie), production);
+      assert.doesNotMatch(cookie, /; Domain=/i);
+      for (const flag of ["HttpOnly", "Path=/", "SameSite=Lax"])
         assert.ok(cookie.toLowerCase().includes(flag.toLowerCase()));
       return cookie.split(";")[0];
     };
@@ -86,8 +95,8 @@ describe("Better Auth", () => {
     };
   }
 
-  async function registered(t: TestContext) {
-    const ctx = fixture();
+  async function registered(t: TestContext, env: NodeJS.ProcessEnv = {}) {
+    const ctx = fixture({ env });
     const { call, email, password } = ctx;
     t.after(async () => {
       await db.query('DELETE FROM "user" WHERE email=$1', [email]);
@@ -170,6 +179,16 @@ describe("Better Auth", () => {
     assert.deepEqual(await wrong.json(), await unknown.json());
   });
 
+  test("production session uses the host-only secure cookie", async (t) => {
+    const { login, get } = await registered(t, { NODE_ENV: "production" });
+    const cookie = await login();
+    await get(cookie);
+    for (const name of ["session", "__Secure-better-auth.session_token"])
+      await assert.rejects(get(cookie.replace("__Host-session", name)), {
+        message: "UNAUTHORIZED",
+      });
+  });
+
   test("login rotates cookies and logout revokes only the selected session", async (t) => {
     const { call, user, get, login } = await registered(t);
     const first = await login();
@@ -229,7 +248,7 @@ describe("Better Auth", () => {
     const last = await login();
     const updated = await call("/auth/marketing", { marketing: true }, last);
     assert.ok(updated.ok);
-    await checkCookies(updated, "session_token");
+    await checkCookies(updated, "session");
     await assert.rejects(
       call("/auth/marketing", { marketing: false, name: "extra" }, last),
       ZodError,

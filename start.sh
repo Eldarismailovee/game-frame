@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${NODE_ENV:-}" = production ]; then
+  echo "Local preview disabled in production" >&2
+  exit 2
+fi
 umask 077
 
 mkdir -p .preview
@@ -18,5 +22,4 @@ if ! openssl x509 -in .preview/localhost.crt -checkend 3600 -noout >/dev/null 2>
   fi
 fi
 
-export AUTH_SECRET="$(cat .preview/auth-secret)"
 exec node src/server.ts

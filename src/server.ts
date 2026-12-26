@@ -1,6 +1,11 @@
+import { env } from "./env.ts";
+import { allowedOrigin, requestPeer, ready } from "./http-policy.ts";
+import {
+  createServer as createHttpServer,
+  type RequestListener,
+} from "node:http";
 import { createSceneReports } from "./scene-reports.ts";
 import {
-  auditSigner,
   reportFailure,
   requestTrace,
   httpRecorder,
@@ -11,9 +16,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:https";
 import { sendAuthResponse } from "./auth-response.ts";
 import { createAuth, startLimitCleanup } from "./auth.ts";
-import nodemailer from "nodemailer";
 import { readFileSync } from "node:fs";
-import { createHmac, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { z } from "zod";
 import { service } from "./service.ts";
@@ -24,15 +28,9 @@ import example from "../examples/storyboard.json" with { type: "json" };
 import contract from "../release/contract.json" with { type: "json" };
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-function isAllowedOrigin(req: IncomingMessage, origin: string, apple: boolean) {
-  if (apple || req.headers.origin === origin) return true;
-  return (
-    req.headers.origin === undefined &&
-    ["GET", "HEAD"].includes(req.method ?? "")
-  );
-}
-
-const db = new Pool();
+const { database, authSecret, audit, origin, port, host, tls } = env;
+const protocol = new URL(origin).protocol;
+const db = new Pool(database);
 db.on("error", (error) => reportFailure(error, "DB_POOL_ERROR"));
 const { limits } = contract;
 
@@ -119,44 +117,28 @@ function configuredGenerator() {
     },
   );
 }
-const authSecret =
-  process.env.BETTER_AUTH_SECRET ??
-  readFileSync(
-    process.env.AUTH_SECRET_PATH ?? ".preview/auth-secret",
-    "utf8",
-  ).trim();
-const auditKey = process.env.STORYBOARD_AUDIT_KEY;
-const auditVersion = process.env.STORYBOARD_AUDIT_KEY_VERSION;
-if ((auditKey === undefined) !== (auditVersion === undefined))
-  throw new Error("INVALID_AUDIT_CONFIG");
-// Local preview derives a dedicated key. Deployments can rotate it independently.
-const audit = auditSigner(
-  auditKey ??
-    createHmac("sha256", authSecret)
-      .update("storyboard/audit/local-v1")
-      .digest("hex"),
-  auditVersion ?? "local-v1",
-);
-const handle = service(
-  db,
-  live ? configuredGenerator() : demo,
-  live ? "ai" : "demo",
-  audit,
-);
+const generator = live ? configuredGenerator() : demo;
+let activeGenerations = 0;
+let isShuttingDown = false;
+const generate: Generator = async (...args) => {
+  if (isShuttingDown) throw new Failure(503, "SHUTTING_DOWN");
+  if (!live) return generator(...args);
+  activeGenerations++;
+  try {
+    return await generator(...args);
+  } finally {
+    activeGenerations--;
+  }
+};
+generate.requestedModel = generator.requestedModel;
+const handle = service(db, generate, live ? "ai" : "demo", audit);
 const requestTimeout = z.coerce
   .number()
   .int()
   .positive()
   .default(90000)
   .parse(process.env.STORYBOARD_REQUEST_TIMEOUT_MS);
-const port = Number(process.env.PORT ?? 4173);
-const origin = process.env.AUTH_ORIGIN ?? "https://localhost:" + port;
-if (new URL(origin).origin !== origin || !origin.startsWith("https://"))
-  throw new Error("Требуется HTTPS origin");
-const smtp =
-  process.env.SMTP_URL && process.env.MAIL_FROM
-    ? nodemailer.createTransport(process.env.SMTP_URL)
-    : null;
+const { smtp } = env;
 const reportAddress = z
   .email()
   .safeParse(process.env.STORYBOARD_REPORTS_EMAIL).data;
@@ -208,27 +190,21 @@ const assets = new Map([
 const http = httpRecorder(db);
 const stopCleanup = startLimitCleanup(db, http.flush);
 const active = new Set<Promise<void>>();
-const server = createServer(
-  {
-    key: readFileSync(process.env.TLS_KEY_PATH ?? ".preview/localhost.key"),
-    cert: readFileSync(process.env.TLS_CERT_PATH ?? ".preview/localhost.crt"),
-  },
-  (req, res) => {
-    const trace = requestTrace();
-    res.setHeader("X-Request-Id", trace.requestId);
-    http.watch(res, req.method ?? "", trace);
-    const task = serve(req, res, trace);
-    active.add(task);
-    task
-      .catch((error) => {
-        reportFailure(error, "RESPONSE_ERROR", trace.requestId);
-        res.destroy();
-      })
-      .finally(() => active.delete(task));
-  },
-).listen(port, process.env.LISTEN_HOST ?? "127.0.0.1", () =>
-  console.log("SERVER_READY"),
-);
+const listener: RequestListener = (req, res) => {
+  const trace = requestTrace();
+  res.setHeader("X-Request-Id", trace.requestId);
+  http.watch(res, req.method ?? "", trace);
+  const task = serve(req, res, trace);
+  active.add(task);
+  task
+    .catch((error) => {
+      reportFailure(error, "RESPONSE_ERROR", trace.requestId);
+      res.destroy();
+    })
+    .finally(() => active.delete(task));
+};
+const server = tls ? createServer(tls, listener) : createHttpServer(listener);
+server.listen(port, host, () => console.log("SERVER_READY"));
 
 async function serve(
   req: IncomingMessage,
@@ -265,21 +241,31 @@ async function serve(
       throw new Failure(400, "INVALID_URL");
     }
     const path = url.pathname;
+    if (req.method === "GET" && path === "/healthz")
+      return send(200, { ok: true });
+    if (req.method === "GET" && path === "/readyz") {
+      const ok = await ready(db, () => isShuttingDown);
+      return send(ok ? 200 : 503, { ok });
+    }
+    if (isShuttingDown) return send(503, { error: "SHUTTING_DOWN" });
+    const peer = requestPeer(
+      req.socket.remoteAddress ?? "unknown",
+      "encrypted" in req.socket && req.socket.encrypted === true,
+      req.headers,
+      env.TRUSTED_PROXY_IPS,
+    );
+    if (
+      url.origin !== origin ||
+      req.headers.host !== url.host ||
+      peer.protocol !== protocol ||
+      !allowedOrigin(req.method ?? "", req.headers, origin)
+    )
+      throw new Failure(403, "FORBIDDEN");
     const reportRoute = path.match(
       /^\/projects\/([\w-]+)\/storyboard\/reports$/,
     );
     if (reportRoute && !reports.enabled)
       return send(404, { error: "NOT_FOUND" });
-    const apple =
-      req.method === "POST" &&
-      path === "/api/auth/callback/apple" &&
-      req.headers.origin === "https://appleid.apple.com";
-    if (
-      url.origin !== origin ||
-      req.headers.host !== url.host ||
-      !isAllowedOrigin(req, origin, apple)
-    )
-      throw new Failure(403, "FORBIDDEN");
     res.setHeader("Referrer-Policy", "no-referrer");
     if (path === "/mode" && req.method === "GET")
       return send(200, { live, reportsEnabled: reports.enabled });
@@ -291,7 +277,6 @@ async function serve(
       return;
     }
     const headers = new Headers({ cookie: req.headers.cookie ?? "" });
-    if (req.headers.origin) headers.set("origin", req.headers.origin);
     const authRoute =
       path.startsWith("/auth/") ||
       path.startsWith("/api/auth/") ||
@@ -306,6 +291,12 @@ async function serve(
     const hasBody =
       Number(req.headers["content-length"]) > 0 ||
       req.headers["transfer-encoding"] !== undefined;
+    if (authRoute) {
+      for (const name of ["origin", "referer", "content-type"] as const) {
+        const value = req.headers[name];
+        if (value !== undefined) headers.set(name, value);
+      }
+    }
     if (hasBody) {
       if (req.method === "GET" || req.method === "HEAD")
         throw new Failure(400, "UNEXPECTED_BODY");
@@ -313,8 +304,7 @@ async function serve(
         ?.split(";", 1)[0]
         .trim()
         .toLowerCase();
-      if (!apple && mime !== "application/json")
-        throw new Failure(415, "CONTENT_TYPE");
+      if (mime !== "application/json") throw new Failure(415, "CONTENT_TYPE");
       const chunks: Buffer[] = [];
       let size = 0;
       for await (const chunk of req) {
@@ -323,10 +313,6 @@ async function serve(
         chunks.push(chunk);
       }
       raw = Buffer.concat(chunks).toString();
-      headers.set(
-        "content-type",
-        req.headers["content-type"] ?? "application/json",
-      );
       if (!authRoute && raw.length > 0) body = JSON.parse(raw);
     }
     if (authRoute) {
@@ -336,7 +322,7 @@ async function serve(
           body: raw,
           method: req.method,
         }),
-        req.socket.remoteAddress ?? "unknown",
+        peer.ip,
       );
       if (response.status >= 500) {
         reportFailure(null, "AUTH_SERVER_ERROR", requestId);
@@ -408,23 +394,35 @@ async function serve(
   }
 }
 
-let closing = false;
-function shutdown() {
-  if (closing) return;
-  closing = true;
+async function shutdown() {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   stopCleanup();
-  server.close(async () => {
-    try {
-      // Disconnected clients can still have cancellation cleanup in progress.
-      await Promise.allSettled(active);
-      smtp?.close();
-      await db.end();
-      http.flush();
-    } catch (error) {
-      reportFailure(error, "SHUTDOWN_ERROR");
-      process.exitCode = 1;
-    }
-  });
+  let ending: Promise<void> | undefined;
+  const endPool = () => (ending ??= db.end());
+  const deadline = setTimeout(() => {
+    console.warn("SHUTDOWN_TIMEOUT", { activeGenerations });
+    server.closeAllConnections();
+    smtp?.close();
+    void endPool().catch(() => {});
+    process.exit(0);
+  }, 15000);
+  try {
+    const closed = new Promise<void>((resolve) =>
+      server.close(() => resolve()),
+    );
+    await closed;
+    // Includes generators still completing after a client disconnect.
+    await Promise.allSettled(active);
+    smtp?.close();
+    await endPool();
+    http.flush();
+    clearTimeout(deadline);
+    process.exit(0);
+  } catch (error) {
+    reportFailure(error, "SHUTDOWN_ERROR");
+    process.exit(1);
+  }
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

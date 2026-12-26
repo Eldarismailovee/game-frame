@@ -20,9 +20,11 @@ import {
 } from "./credentials.ts";
 
 import { Failure } from "./model.ts";
+import { allowedOrigin } from "./http-policy.ts";
 
 type Provider = "google" | "github" | "apple";
 type Mail = (address: string, link: string) => Promise<void>;
+
 export function deliveryFailure(error: unknown, deliveryId: string) {
   const diagnostic = z
     .object({
@@ -67,6 +69,7 @@ export function authConfig(
   env: NodeJS.ProcessEnv = process.env,
 ) {
   const providers = enabledProviders(env);
+  const production = env.NODE_ENV === "production";
   function social(name: Provider, scope: string[]) {
     if (!providers.includes(name)) return undefined;
     return {
@@ -87,9 +90,21 @@ export function authConfig(
       ...(providers.includes("apple") ? ["https://appleid.apple.com"] : []),
     ],
     advanced: {
-      useSecureCookies: true,
+      // Better Auth otherwise adds its own __Secure- prefix to the explicit name.
+      useSecureCookies: false,
+      cookies: {
+        session_token: {
+          name: production ? "__Host-session" : "session",
+          attributes: {
+            path: "/",
+            secure: production,
+            httpOnly: true,
+            sameSite: "lax",
+          },
+        },
+      },
       defaultCookieAttributes: {
-        secure: true,
+        secure: production,
         httpOnly: true,
         sameSite: "lax",
       },
@@ -238,32 +253,15 @@ export function createAuth(
     const path = url.pathname;
     const json = (data: unknown, status = 200) =>
       Response.json(data, { status });
-    const headers = new Headers({
-      "content-type": "application/json",
-      origin: origin,
-      cookie: req.headers.get("cookie") ?? "",
-    });
-    async function call(endpoint: string, body?: unknown) {
-      return auth.handler(
-        new Request(origin + "/api/auth/" + endpoint, {
-          headers,
-          method: body === undefined ? "GET" : "POST",
-          body: JSON.stringify(body),
-        }),
-      );
-    }
-    function result(response: Response, error = "AUTH_FAILED") {
-      const out = response.ok
-        ? json({ ok: true })
-        : json({ error }, response.status);
-      for (const cookie of response.headers.getSetCookie())
-        out.headers.append("set-cookie", cookie);
-      return out;
-    }
+
     if (/^\/api\/auth\/callback\/(apple|google|github)$/.test(path))
       return auth.handler(req);
+
+    const cookie = req.headers.get("cookie") ?? "";
+
     if (req.method === "GET" && path === "/auth/session") {
-      const current = await auth.api.getSession({ headers });
+      const sessionHeaders = new Headers({ cookie });
+      const current = await auth.api.getSession({ headers: sessionHeaders });
       const user = current?.user;
       const hasPassword =
         user &&
@@ -281,8 +279,39 @@ export function createAuth(
           : null,
       });
     }
-    if (req.method !== "POST" || req.headers.get("origin") !== origin)
+
+    const source = {
+      origin: req.headers.get("origin") ?? undefined,
+      referer: req.headers.get("referer") ?? undefined,
+    };
+    if (req.method !== "POST" || !allowedOrigin(req.method, source, origin))
       throw new Failure(403, "FORBIDDEN");
+
+    const headers = new Headers({
+      "content-type": "application/json",
+      cookie,
+    });
+    if (source.origin !== undefined) headers.set("origin", source.origin);
+    else if (source.referer) headers.set("referer", source.referer);
+
+    async function call(endpoint: string, body?: unknown) {
+      return auth.handler(
+        new Request(origin + "/api/auth/" + endpoint, {
+          headers,
+          method: body === undefined ? "GET" : "POST",
+          body: JSON.stringify(body),
+        }),
+      );
+    }
+    function result(response: Response, error = "AUTH_FAILED") {
+      const out = response.ok
+        ? json({ ok: true })
+        : json({ error }, response.status);
+      for (const cookieHeader of response.headers.getSetCookie())
+        out.headers.append("set-cookie", cookieHeader);
+      return out;
+    }
+
     const raw = await req.text();
     const body = raw.length ? JSON.parse(raw) : {};
     if (
