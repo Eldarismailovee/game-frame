@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+if [ "${NODE_ENV:-}" = production ]; then
+  echo "Local preview disabled in production" >&2
+  exit 2
+fi
 umask 077
 base="$PWD/.preview"
 mkdir -p "$base"
