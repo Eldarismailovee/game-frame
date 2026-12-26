@@ -7,7 +7,8 @@ import warnings
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
-verify = runpy.run_path(str(Path(__file__).with_name("check-archives.py")))["verify"]
+policy = runpy.run_path(str(Path(__file__).with_name("check-archives.py")))
+verify = policy["verify"]
 
 
 class Archives(unittest.TestCase):
@@ -18,6 +19,11 @@ class Archives(unittest.TestCase):
             for name, value in entries:
                 out.writestr(name, value)
         verify(data.getvalue(), {"README.md": hashlib.sha256(b"ok").digest()})
+
+    def test_template(self):
+        policy["verify_template"](b"NODE_ENV=production\nPORT=3000\nSESSION_SECRET=")
+        with self.assertRaisesRegex(ValueError, "private-path"):
+            policy["verify_template"](b"SESSION_SECRET=filled")
 
     def test_valid(self):
         self.check([("README.md", b"ok")])
