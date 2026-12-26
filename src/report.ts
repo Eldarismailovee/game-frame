@@ -1,3 +1,4 @@
+import { databaseConfig } from "./config.ts";
 import { readFileSync } from "node:fs";
 import { Pool, type PoolClient } from "pg";
 import { z } from "zod";
@@ -59,7 +60,7 @@ export async function storyboardReport(
 }
 
 if (import.meta.main) {
-  const db = new Pool();
+  const db = new Pool(databaseConfig(process.env));
   try {
     const [from, to, file, dropped] = process.argv.slice(2);
     const tariffs = JSON.parse(readFileSync(file, "utf8"));

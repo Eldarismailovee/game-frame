@@ -16,6 +16,7 @@ import {
   storyboardResponse,
 } from "../release/storyboard.mts";
 import { checkComposition, readDocument, saveDocument } from "./provenance.ts";
+import { legacyFingerprint } from "./legacy-operations.ts";
 import { reserve, lookup, finish, replay, type Outcome } from "./operations.ts";
 import { Failure, type Generator } from "./model.ts";
 
@@ -59,10 +60,10 @@ async function recoverDraft(db: PoolClient, project: string, owner: string) {
   const {
     rows: [last],
   } = await db.query(
-    `SELECT r.result,r.fingerprint,k.operation_id,
+    `SELECT r.result,r.fingerprint,k.operation_id,k.legacy_fingerprint,
        (SELECT source FROM storyboard_scene_evidence e WHERE e.operation_id=k.operation_id LIMIT 1) AS source
      FROM storyboard_requests r JOIN storyboard_closed_keys k
-       ON k.project_id=r.project_id AND k.key_hash=encode(sha256(convert_to(r.request_key::text,'UTF8')),'hex')
+       ON k.project_id=r.project_id AND k.fingerprint=r.fingerprint AND k.key_hash=encode(sha256(convert_to(r.request_key::text,'UTF8')),'hex')
      WHERE r.project_id=$1 AND k.owner_id=$2 AND k.status='SUCCEEDED'
        AND r.created_at > statement_timestamp()-interval '1 hour'
        AND r.result->>'revision'='0'
@@ -72,7 +73,9 @@ async function recoverDraft(db: PoolClient, project: string, owner: string) {
   if (
     !last ||
     last.fingerprint !==
-      fingerprintFor(owner, "generate", undefined, last.result.script)
+      (last.legacy_fingerprint
+        ? legacyFingerprint("generate", undefined, last.result.script)
+        : fingerprintFor(owner, "generate", undefined, last.result.script))
   )
     return null;
   const board = storyboard.parse(last.result);
@@ -177,7 +180,14 @@ export function service(
       // Replays are independent of subsequent changes to the saved document.
       if (!claim)
         return {
-          operation: await lookup(db, project, owner, requestKey, fingerprint),
+          operation: await lookup(
+            db,
+            project,
+            owner,
+            requestKey,
+            fingerprint,
+            legacyFingerprint(action, target, board ?? script),
+          ),
         };
       const current = await readDocument(db, project);
       if (board) checkComposition(current, board);

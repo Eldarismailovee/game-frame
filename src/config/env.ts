@@ -1,6 +1,6 @@
 import { z } from "zod";
 import nodemailer from "nodemailer";
-import { serverConfig } from "./config.ts";
+import { serverConfig } from "../config.ts";
 
 function mailTransport() {
   const { SMTP_URL, MAIL_FROM } = process.env;

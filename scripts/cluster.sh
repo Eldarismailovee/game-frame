@@ -33,7 +33,7 @@ case "$1" in
   integration)
     npm test
     before=$(versions)
-    test "$(cut -c1-3 <<< "$before")" = "$(seq -f '%03g' 1 8)"
+    test "$(cut -c1-3 <<< "$before")" = "$(seq -f '%03g' 1 9)"
     npm run migrate
     test "$(versions)" = "$before"
     ;;
@@ -53,7 +53,7 @@ case "$1" in
       sleep 0.5
     done
     test "$ready" = true
-    test "$(cut -c1-3 <<< "$(versions)")" = "$(seq -f '%03g' 1 8)"
+    test "$(cut -c1-3 <<< "$(versions)")" = "$(seq -f '%03g' 1 9)"
     npm run test:browser
     ;;
   *) exit 2 ;;

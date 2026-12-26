@@ -2,7 +2,16 @@ node_modules/
 dist/
 .preview/
 .env*
+*.env
+*.local
+!.env*.example
+!*.example
 __pycache__/
 
 # Local editor locks
 .~lock.*#
+
+# Database backups and storage credentials
+*.dump
+rclone.conf
+postgres-password

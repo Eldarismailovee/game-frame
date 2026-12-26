@@ -89,13 +89,14 @@ export async function lookup(
   owner: string,
   key: string,
   fingerprint?: string,
+  legacy?: string,
 ): Promise<Operation> {
   const hash = digest(key);
   // Lock before checking the deadline so a concurrent finalizer cannot race expiry.
   const {
     rows: [row],
   } = await db.query(
-    `SELECT operation_id,owner_id,fingerprint FROM storyboard_closed_keys
+    `SELECT operation_id,owner_id,fingerprint,legacy_fingerprint FROM storyboard_closed_keys
      WHERE project_id=$1 AND key_hash=$2 FOR UPDATE`,
     [project, hash],
   );
@@ -103,7 +104,11 @@ export async function lookup(
     if (fingerprint) throw new Failure(409, "IDEMPOTENCY_CONFLICT");
     throw new Failure(404, "NOT_FOUND");
   }
-  if (fingerprint && row.fingerprint !== fingerprint)
+  if (
+    fingerprint &&
+    row.fingerprint !== fingerprint &&
+    !(row.legacy_fingerprint && row.fingerprint === legacy)
+  )
     throw new Failure(409, "IDEMPOTENCY_CONFLICT");
   await db.query(expireSql + " AND operation_id=$1", [row.operation_id]);
   const {

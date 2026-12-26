@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 -- The migration supplies the template from examples/storyboard.json.
 CREATE TABLE IF NOT EXISTS storyboard_starter (
   singleton boolean PRIMARY KEY CHECK (singleton),
