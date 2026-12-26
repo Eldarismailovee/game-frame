@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 CREATE TABLE IF NOT EXISTS projects (id text PRIMARY KEY, owner_id text NOT NULL, title text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS storyboards (
   project_id text PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,

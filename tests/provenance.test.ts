@@ -314,3 +314,95 @@ for (const mode of ["project", "user"])
       0,
     );
   });
+
+async function savedWithReport(t: TestContext) {
+  const f = await fixture(t);
+  const key = randomUUID();
+  const generated = await f.generate(key);
+  await f.put({ ...generated.board, operations: generated.operations });
+  await f.db.query(
+    `INSERT INTO storyboard_reports(project_id,operation_id,scene_id,reason,recipient,status)
+    VALUES ($1,$2,$3,'other','qa','pending')`,
+    [f.project, generated.operationId, generated.board.scenes[0].id],
+  );
+  return { ...f, ...generated, key };
+}
+
+test("deleting the previous owner preserves transferred project history and closes the key", async (t) => {
+  const a = await savedWithReport(t);
+  const b = await fixture(t);
+  await a.db.query("UPDATE projects SET owner_id=$1 WHERE id=$2", [
+    b.owner,
+    a.project,
+  ]);
+  await a.db.query('DELETE FROM "user" WHERE id=$1', [a.owner]);
+  const { rows } = await a.db.query(
+    `SELECT owner_id,status,
+    (SELECT count(*)::int FROM storyboard_scene_origins WHERE operation_id=k.operation_id) AS origins,
+    (SELECT count(*)::int FROM storyboard_put_audit WHERE operation_id=k.operation_id) AS audit,
+    (SELECT count(*)::int FROM storyboard_reports WHERE operation_id=k.operation_id) AS reports
+    FROM storyboard_closed_keys k WHERE operation_id=$1`,
+    [a.operationId],
+  );
+  assert.deepEqual(rows, [
+    { owner_id: null, status: "SUCCEEDED", origins: 2, audit: 2, reports: 1 },
+  ]);
+  const run = a.app.bind(null, b.owner, a.project);
+  await assert.rejects(run("operations", undefined, a.key), { status: 404 });
+  await assert.rejects(run("generate", { script: "QA" }, a.key), {
+    message: "IDEMPOTENCY_CONFLICT",
+  });
+  assert.equal(a.calls(), 1);
+  const saved = storyboardResponse.parse(
+    await run("save", { ...a.board, revision: 1, operations: a.operations }),
+  );
+  assert.equal(
+    saved.provenance[a.operations[0].sceneId].operationId,
+    a.operationId,
+  );
+});
+
+test("project and operation must agree across history tables", async (t) => {
+  const a = await savedWithReport(t);
+  const b = await fixture(t);
+  const { operationId } = await b.generate();
+  await a.db.query(
+    `INSERT INTO storyboard_http_measurements(request_id,route_template,method,handling_kind,status_code,http_ms,operation_id,project_id)
+    VALUES(gen_random_uuid(),'generate','POST','new',200,1,$1,$2)`,
+    [a.operationId, a.project],
+  );
+  for (const table of [
+    "storyboard_scene_origins",
+    "storyboard_put_audit",
+    "storyboard_reports",
+    "storyboard_http_measurements",
+  ]) {
+    await assert.rejects(
+      a.db.query(
+        "UPDATE " + table + " SET operation_id=$1 WHERE project_id=$2",
+        [operationId, a.project],
+      ),
+      { code: "23503" },
+      table,
+    );
+  }
+});
+
+test("cached tokens require known and sufficient input tokens", async (t) => {
+  const f = await fixture(t);
+  const { operationId } = await f.generate();
+  for (const [input, cached, valid] of [
+    [1000, 500, true],
+    [1000, 1500, false],
+    [null, 500, false],
+    [null, null, true],
+    [1000, -1, false],
+  ] as const) {
+    const update = f.db.query(
+      "UPDATE storyboard_operation_metrics SET input_tokens=$2,cached_tokens=$3 WHERE operation_id=$1",
+      [operationId, input, cached],
+    );
+    if (valid) assert.equal((await update).rowCount, 1);
+    else await assert.rejects(update, { code: "23514" });
+  }
+});

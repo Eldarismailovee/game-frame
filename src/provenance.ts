@@ -114,6 +114,7 @@ async function resolveOrigins(
     );
     if (
       operationId &&
+      operationId !== prior?.operationId &&
       !proof &&
       !rows.some(
         (r) =>

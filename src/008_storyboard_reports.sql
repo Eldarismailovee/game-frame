@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 CREATE TABLE storyboard_reports (
   report_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id text NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

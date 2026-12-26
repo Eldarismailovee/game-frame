@@ -1,8 +1,9 @@
+SET lock_timeout = '2s';
 -- No changes to storyboards.document or to the previous server's INSERT shape.
 CREATE TABLE storyboard_closed_keys (
   operation_id uuid PRIMARY KEY,
   project_id text NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  owner_id text NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
+  owner_id text REFERENCES "user"(id) ON DELETE SET NULL,
   key_hash text NOT NULL,
   fingerprint text NOT NULL,
   status text NOT NULL CHECK (status IN ('SUCCEEDED','FAILED','UNKNOWN_EXPIRED')),

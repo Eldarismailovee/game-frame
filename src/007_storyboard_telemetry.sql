@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 -- Optional detail rows. Never backfill historical calls with today's bundle.
 CREATE TABLE storyboard_operation_metrics (
   operation_id uuid PRIMARY KEY REFERENCES storyboard_closed_keys(operation_id) ON DELETE CASCADE,

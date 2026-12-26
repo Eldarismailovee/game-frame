@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 -- Preserve historical projects without granting access to a future matching ID.
 ALTER TABLE projects
   ADD COLUMN legacy_owner_id text,

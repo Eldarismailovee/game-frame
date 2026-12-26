@@ -1,3 +1,4 @@
+SET lock_timeout = '2s';
 -- Extend the permanent key ledger without rewriting the response cache or scene FKs.
 ALTER TABLE storyboard_closed_keys
   DROP CONSTRAINT storyboard_closed_keys_status_check,
