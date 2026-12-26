@@ -64,7 +64,7 @@ export async function seed(
     const res = await login("/login");
     const cookie = res.headers
       .getSetCookie()
-      .find((s) => s.includes("session_token="))
+      .find((s) => s.startsWith("session="))
       ?.split(";")[0];
     assert.ok(cookie);
     const { user } = await auth.session(new Headers({ cookie }));
